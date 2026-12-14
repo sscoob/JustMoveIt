@@ -168,8 +168,29 @@ impl DeviceBackend for WpdBackend {
 
             if count == 0 {
                 self.close_device();
-                return Ok(Vec::new());
+                // Recreate PortableDeviceManager once to clear any stale WPD COM cache after USB replug
+                if let Ok(fresh) = CoCreateInstance::<_, IPortableDeviceManager>(
+                    &PortableDeviceManager,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                ) {
+                    let _ = fresh.RefreshDeviceList();
+                    let mut fresh_count: u32 = 0;
+                    if fresh.GetDevices(std::ptr::null_mut(), &mut fresh_count).is_ok()
+                        && fresh_count > 0
+                    {
+                        self.manager = Some(fresh);
+                        count = fresh_count;
+                    } else {
+                        self.manager = Some(fresh);
+                        return Ok(Vec::new());
+                    }
+                } else {
+                    return Ok(Vec::new());
+                }
             }
+
+            let mgr = self.manager.as_ref().unwrap();
 
             let mut raw_ids: Vec<PWSTR> = vec![PWSTR::null(); count as usize];
             mgr.GetDevices(raw_ids.as_mut_ptr(), &mut count)

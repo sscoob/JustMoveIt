@@ -22,6 +22,14 @@ fn main() {
                 println!("JustMoveIt {}", install::APP_VERSION);
                 return;
             }
+            "--diagnose" => {
+                run_diagnose(&data_dir);
+                return;
+            }
+            "--sync-now" => {
+                run_cli_sync(&data_dir);
+                return;
+            }
             "--install" => match install::install_current_exe() {
                 Ok(msg) => {
                     println!("{msg}");
@@ -103,4 +111,219 @@ fn main() {
             )))
         }),
     );
+}
+
+fn run_diagnose(data_dir: &std::path::Path) {
+    use chrono::{Datelike, Local, Utc};
+    use justmoveit::config::AppConfig;
+    use justmoveit::device::DeviceBackend;
+    use justmoveit::manifest::SyncManifest;
+    use std::collections::BTreeMap;
+
+    let cfg = AppConfig::load(data_dir);
+    let manifest = SyncManifest::load(data_dir);
+    println!("Config: mode={:?} filter={:?} dest={}", cfg.mode, cfg.age_filter, cfg.destination_dir.display());
+    println!("Manifest total entries: {}", manifest.total_synced_items());
+
+    #[cfg(windows)]
+    {
+        let mut wpd = match justmoveit::device::wpd::WpdBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("WPD init failed: {e}");
+                return;
+            }
+        };
+        let devs = match wpd.list_devices() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("list_devices failed: {e}");
+                return;
+            }
+        };
+        println!("Connected WPD devices: {}", devs.len());
+        for d in &devs {
+            println!("  - {} (apple={}, id={})", d.name, d.is_apple, d.id);
+        }
+        let Some(dev) = devs.first() else {
+            return;
+        };
+        let (info, items) = match wpd.scan_device(&dev.id) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("scan_device failed: {e}");
+                return;
+            }
+        };
+        println!("Scanned {} total items (state={:?})", items.len(), info.state);
+
+        let now = Utc::now();
+        let cutoff = now - chrono::Duration::days(90);
+        let mut by_month: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new(); // (total, in_manifest, older_than_90d)
+        let mut folder_mismatch_samples = Vec::new();
+        let mut older_unmatched_samples = Vec::new();
+        let mut older_in_manifest = 0usize;
+        let mut older_not_in_manifest = 0usize;
+
+        for item in &items {
+            let local_dt = item.created_at.with_timezone(&Local);
+            let ym = format!("{:04}-{:02}", local_dt.year(), local_dt.month());
+            let in_m = manifest.is_synced(&info.id, item);
+            let is_old = item.created_at <= cutoff;
+            let e = by_month.entry(ym).or_insert((0, 0, 0));
+            e.0 += 1;
+            if in_m {
+                e.1 += 1;
+            }
+            if is_old {
+                e.2 += 1;
+                if in_m {
+                    older_in_manifest += 1;
+                } else {
+                    older_not_in_manifest += 1;
+                    if older_unmatched_samples.len() < 15 {
+                        older_unmatched_samples.push(format!(
+                            "  {} | folder={} | date={} | size={} | can_del={}",
+                            item.name,
+                            item.relative_folder,
+                            local_dt.format("%Y-%m-%d %H:%M"),
+                            item.size,
+                            item.can_delete
+                        ));
+                    }
+                }
+            } else {
+                // Check if DCIM folder name looks like an older month (e.g. 202504__) while date is newer!
+                let folder_tail = item.relative_folder.rsplit('/').next().unwrap_or("");
+                if folder_tail.len() >= 6 && folder_tail[..6].chars().all(|c| c.is_ascii_digit()) {
+                    let fy: i32 = folder_tail[..4].parse().unwrap_or(9999);
+                    let fm: u32 = folder_tail[4..6].parse().unwrap_or(12);
+                    if (fy, fm) < (2026, 9) && folder_mismatch_samples.len() < 20 {
+                        folder_mismatch_samples.push(format!(
+                            "  {} | folder={} | wpd_date={} | size={} | in_manifest={}",
+                            item.name,
+                            item.relative_folder,
+                            local_dt.format("%Y-%m-%d %H:%M"),
+                            item.size,
+                            in_m
+                        ));
+                    }
+                }
+            }
+        }
+
+        println!("Items older than 90d (<= {}): in_manifest={} | NOT_in_manifest={}", cutoff.with_timezone(&Local).format("%Y-%m-%d"), older_in_manifest, older_not_in_manifest);
+        println!("Breakdown by WPD year-month (total / in_manifest / older_than_90d):");
+        for (ym, (tot, inm, old)) in &by_month {
+            println!("  {ym}: total={tot}, in_manifest={inm}, older90d={old}");
+        }
+        if !older_unmatched_samples.is_empty() {
+            println!("Sample older-than-90d NOT in manifest:");
+            for s in &older_unmatched_samples {
+                println!("{s}");
+            }
+        }
+        if !folder_mismatch_samples.is_empty() {
+            println!("Sample DCIM folder < 2026-09 whose WPD date is NEWER than 90d:");
+            for s in &folder_mismatch_samples {
+                println!("{s}");
+            }
+        }
+    }
+}
+
+fn run_cli_sync(data_dir: &std::path::Path) {
+    use justmoveit::config::AppConfig;
+    use justmoveit::device::DeviceBackend;
+    use justmoveit::engine::{build_scan_result, execute_transfer};
+    use justmoveit::manifest::SyncManifest;
+    use justmoveit::model::format_bytes;
+    use std::sync::atomic::AtomicBool;
+
+    let cfg = AppConfig::load(data_dir);
+    let mut manifest = SyncManifest::load(data_dir);
+
+    #[cfg(windows)]
+    {
+        let mut wpd = match justmoveit::device::wpd::WpdBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("WPD init failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        let devs = match wpd.list_devices() {
+            Ok(d) if !d.is_empty() => d,
+            Ok(_) => {
+                eprintln!("No iPhone connected.");
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("list_devices failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        let (dev, items) = match wpd.scan_device(&devs[0].id) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("scan_device failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        let scan = build_scan_result(devs, Some(dev.clone()), items, &cfg, &manifest);
+        println!(
+            "Ready: {} items ({}) into {} folders (mode={:?}, filter={:?})",
+            scan.new_items.len(),
+            format_bytes(scan.total_new_bytes),
+            scan.folder_plan.len(),
+            cfg.mode,
+            cfg.age_filter
+        );
+        if scan.new_items.is_empty() {
+            println!("Nothing left to sync.");
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let mut last_idx = 0usize;
+        let summary = execute_transfer(
+            &mut wpd,
+            &dev,
+            &scan.new_items,
+            &cfg,
+            &mut manifest,
+            &cancel,
+            |p| {
+                if p.current_index != last_idx
+                    && (p.current_index % 50 == 0 || p.current_index == p.total_items)
+                {
+                    last_idx = p.current_index;
+                    println!(
+                        "[{}/{}] {} ({}) | verified={} freed={} | {:.1} MB/s",
+                        p.current_index,
+                        p.total_items,
+                        p.current_file,
+                        p.stage,
+                        p.verified_count,
+                        format_bytes(p.freed_bytes),
+                        p.speed_bytes_per_sec / (1024.0 * 1024.0)
+                    );
+                }
+            },
+        );
+        println!(
+            "DONE: copied={} skipped={} verified={} deleted={} delete_failed={} failed={} copied_bytes={} freed_bytes={} issues={}",
+            summary.copied_count,
+            summary.skipped_count,
+            summary.verified_count,
+            summary.deleted_count,
+            summary.delete_failed_count,
+            summary.failed_count,
+            format_bytes(summary.bytes_copied),
+            format_bytes(summary.bytes_freed),
+            summary.issues.len()
+        );
+        for iss in summary.issues.iter().take(10) {
+            println!("  ISSUE: {iss}");
+        }
+    }
 }

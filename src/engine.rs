@@ -284,7 +284,7 @@ pub fn build_scan_result(
         if !item_enabled(item.kind, cfg) {
             continue;
         }
-        if manifest.is_synced(&dev.id, item) {
+        if manifest.is_synced_for_mode(&dev.id, item, cfg.mode) {
             res.already_synced_count += 1;
             continue;
         }
@@ -457,6 +457,64 @@ pub fn execute_transfer(
 
         let safe_name = sanitize_filename(&item.name);
         let part_path = staging_dir.join(format!(".{safe_name}.{idx}.jmi-part"));
+
+        // Fast path for MoveAndFreeSpace: if an earlier run already copied & SHA-256 verified this exact file
+        // to disk (deleted_from_device == false), verify the existing PC copy on SSD without re-downloading over USB!
+        if cfg.mode == TransferMode::MoveAndFreeSpace {
+            if let Some(prev) = manifest.find_existing(item).cloned() {
+                let prev_path = PathBuf::from(&prev.dest_path);
+                if !prev.deleted_from_device && !prev.sha256.is_empty() && prev_path.exists() {
+                    if let Ok((disk_size, disk_sha)) = sha256_file(&prev_path) {
+                        if disk_size == prev.size && disk_sha == prev.sha256 {
+                            bytes_done_overall = bytes_done_overall.saturating_add(disk_size);
+                            summary.skipped_count += 1;
+                            summary.verified_count += 1;
+
+                            let sec = start_time.elapsed().as_secs_f64().max(0.05);
+                            on_progress(TransferProgress {
+                                current_index: idx + 1,
+                                total_items,
+                                bytes_done: bytes_done_overall,
+                                total_bytes,
+                                current_file: item.name.clone(),
+                                current_folder: initial_rel_dir.clone(),
+                                stage: "Freeing space (already backed up)".to_string(),
+                                speed_bytes_per_sec: bytes_done_overall as f64 / sec,
+                                verified_count: summary.verified_count,
+                                freed_bytes: summary.bytes_freed,
+                            });
+
+                            let del_res = delete_with_retry(backend, &device.id, &item.object_id);
+                            match del_res {
+                                Ok(()) => {
+                                    summary.deleted_count += 1;
+                                    summary.bytes_freed = summary.bytes_freed.saturating_add(disk_size);
+                                    let _ = manifest.record_synced(ManifestEntry {
+                                        device_id: device.id.clone(),
+                                        persistent_id: item.persistent_id.clone(),
+                                        name: item.name.clone(),
+                                        size: disk_size,
+                                        created_ts: item.created_at.timestamp(),
+                                        sha256: prev.sha256,
+                                        dest_path: prev.dest_path,
+                                        deleted_from_device: true,
+                                        synced_at: Utc::now(),
+                                    });
+                                }
+                                Err(e) => {
+                                    summary.delete_failed_count += 1;
+                                    summary.issues.push(format!(
+                                        "{}: already backed up safely, but iPhone still refused delete ({e})",
+                                        item.name
+                                    ));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
 
         let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
         on_progress(TransferProgress {
@@ -693,7 +751,7 @@ pub fn execute_transfer(
                 freed_bytes: summary.bytes_freed,
             });
 
-            match backend.delete_item(&device.id, &item.object_id) {
+            match delete_with_retry(backend, &device.id, &item.object_id) {
                 Ok(()) => {
                     deleted_from_device = true;
                     summary.deleted_count += 1;
@@ -748,6 +806,25 @@ pub fn execute_transfer(
     }
 
     summary
+}
+
+fn delete_with_retry(
+    backend: &mut dyn DeviceBackend,
+    device_id: &str,
+    object_id: &str,
+) -> Result<(), String> {
+    match backend.delete_item(device_id, object_id) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Only retry transient busy errors; do not stall on refused/access-denied deletes
+            if err.to_ascii_lowercase().contains("busy") {
+                thread::sleep(Duration::from_millis(250));
+                backend.delete_item(device_id, object_id)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 pub enum WorkerCommand {

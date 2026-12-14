@@ -426,6 +426,29 @@ fn end_to_end_move_verifies_then_frees_space_and_handles_refused_delete() {
         fs::read(dest.join("DCIM/100APPLE/IMG_LOCKED.HEIC")).unwrap(),
         payload_b
     );
+
+    // Run 2 (now unlocked!): MoveAndFreeSpace must pick up IMG_LOCKED.HEIC, verify on SSD without re-copying, and delete it!
+    let mut unlocked_backend = FolderMockBackend::new(phone.clone());
+    let devices2 = unlocked_backend.list_devices().unwrap();
+    let (dev2, items2) = unlocked_backend.scan_device(&devices2[0].id).unwrap();
+    let scan2 = build_scan_result(devices2, Some(dev2.clone()), items2, &cfg, &manifest);
+    assert_eq!(scan2.new_items.len(), 1);
+    assert_eq!(scan2.new_items[0].name, "IMG_LOCKED.HEIC");
+
+    let summary2 = execute_transfer(
+        &mut unlocked_backend,
+        &dev2,
+        &scan2.new_items,
+        &cfg,
+        &mut manifest,
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(summary2.copied_count, 0); // verified existing PC copy on SSD without re-downloading!
+    assert_eq!(summary2.skipped_count, 1);
+    assert_eq!(summary2.verified_count, 1);
+    assert_eq!(summary2.deleted_count, 1);
+    assert!(!phone.join("DCIM/100APPLE/IMG_LOCKED.HEIC").exists());
 }
 
 #[test]
