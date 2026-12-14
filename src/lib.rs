@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod config;
 pub mod device;
 pub mod engine;
@@ -5,5 +6,7 @@ pub mod icon;
 pub mod install;
 pub mod manifest;
 pub mod model;
+pub mod organizer;
+pub mod system;
 pub mod ui;
 pub mod wifi_drop;

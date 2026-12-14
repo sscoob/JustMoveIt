@@ -1,4 +1,4 @@
-use crate::model::{FolderLayout, TransferMode};
+use crate::model::{AgeFilter, FolderLayout, TransferMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,10 +9,14 @@ pub struct AppConfig {
     pub destination_dir: PathBuf,
     pub mode: TransferMode,
     pub folder_layout: FolderLayout,
+    pub archive_start_year: i32,
+    pub age_filter: AgeFilter,
     pub include_photos: bool,
     pub include_videos: bool,
     pub include_sidecars: bool,
     pub include_other_files: bool,
+    pub keep_awake: bool,
+    pub sound_on_complete: bool,
     pub dark_mode: bool,
 }
 
@@ -21,11 +25,15 @@ impl Default for AppConfig {
         Self {
             destination_dir: default_backup_dir(),
             mode: TransferMode::MoveAndFreeSpace,
-            folder_layout: FolderLayout::YearMonth,
+            folder_layout: FolderLayout::ArchiveTimeline,
+            archive_start_year: 2024,
+            age_filter: AgeFilter::All,
             include_photos: true,
             include_videos: true,
             include_sidecars: true,
             include_other_files: true,
+            keep_awake: true,
+            sound_on_complete: true,
             dark_mode: false,
         }
     }
@@ -42,7 +50,12 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 pub fn default_backup_dir() -> PathBuf {
-    // Prefer D:\JustMoveIt Backup when D: drive exists and is writable (plenty of storage on laptops)
+    // Auto-detect existing personal iPhone archive if present
+    let personal_archive = Path::new(r"D:\My Iphone Archive\Personal");
+    if personal_archive.exists() {
+        return personal_archive.to_path_buf();
+    }
+    // Otherwise prefer D:\JustMoveIt Backup when D: drive exists
     let d_root = Path::new("D:\\");
     if d_root.exists() {
         return PathBuf::from("D:\\JustMoveIt Backup");
@@ -90,6 +103,9 @@ mod tests {
         let cfg = AppConfig {
             destination_dir: tmp.path().join("Out"),
             mode: TransferMode::BackupOnly,
+            folder_layout: FolderLayout::ArchiveTimeline,
+            archive_start_year: 2024,
+            age_filter: AgeFilter::KeepCurrentMonth,
             dark_mode: true,
             ..Default::default()
         };
@@ -98,6 +114,8 @@ mod tests {
         let loaded = AppConfig::load(tmp.path());
         assert_eq!(loaded.destination_dir, cfg.destination_dir);
         assert_eq!(loaded.mode, TransferMode::BackupOnly);
+        assert_eq!(loaded.folder_layout, FolderLayout::ArchiveTimeline);
+        assert_eq!(loaded.age_filter, AgeFilter::KeepCurrentMonth);
         assert!(loaded.dark_mode);
 
         // UTF-8 BOM tolerance (Windows Notepad / PowerShell 5.1)

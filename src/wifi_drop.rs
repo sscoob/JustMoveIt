@@ -1,6 +1,7 @@
+use crate::archive::{extract_media_date, ArchiveIndex};
 use crate::manifest::SyncManifest;
-use crate::model::{sanitize_filename, ActivityRecord};
-use chrono::{Datelike, Utc};
+use crate::model::{sanitize_filename, ActivityRecord, FolderLayout, MediaKind};
+use chrono::{Datelike, Local, Utc};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ pub struct ReceivedFile {
     pub name: String,
     pub size: u64,
     pub saved_path: PathBuf,
+    pub relative_folder: String,
     pub received_at: chrono::DateTime<Utc>,
 }
 
@@ -47,9 +49,19 @@ impl WifiDropServer {
     pub fn start(
         dest_dir: PathBuf,
         data_dir: PathBuf,
+        layout: FolderLayout,
+        archive_start_year: i32,
         repaint_ctx: Option<egui::Context>,
     ) -> Result<Self, String> {
-        Self::start_on_addr("0.0.0.0", None, dest_dir, data_dir, repaint_ctx)
+        Self::start_on_addr(
+            "0.0.0.0",
+            None,
+            dest_dir,
+            data_dir,
+            layout,
+            archive_start_year,
+            repaint_ctx,
+        )
     }
 
     pub fn start_on_addr(
@@ -57,6 +69,8 @@ impl WifiDropServer {
         preferred_port: Option<u16>,
         dest_dir: PathBuf,
         data_dir: PathBuf,
+        layout: FolderLayout,
+        archive_start_year: i32,
         repaint_ctx: Option<egui::Context>,
     ) -> Result<Self, String> {
         let listener = bind_listener(bind_ip, preferred_port)?;
@@ -106,9 +120,17 @@ impl WifiDropServer {
                         let tok_c = token.clone();
                         let ctx_c = repaint_ctx.clone();
                         thread::spawn(move || {
-                            if let Err(e) =
-                                handle_client(stream, &dest_c, &data_c, &pin_c, &tok_c, &tx_c, ctx_c)
-                            {
+                            if let Err(e) = handle_client(
+                                stream,
+                                &dest_c,
+                                &data_c,
+                                layout,
+                                archive_start_year,
+                                &pin_c,
+                                &tok_c,
+                                &tx_c,
+                                ctx_c,
+                            ) {
                                 let _ = tx_c.send(WifiEvent::Error(e));
                             }
                         });
@@ -172,10 +194,13 @@ fn detect_lan_ip() -> Option<String> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_client(
     stream: TcpStream,
     dest_dir: &Path,
     data_dir: &Path,
+    layout: FolderLayout,
+    archive_start_year: i32,
     pin: &str,
     token: &str,
     tx: &Sender<WifiEvent>,
@@ -206,7 +231,6 @@ fn handle_client(
     let method = parts[0];
     let target = parts[1];
 
-    // Read headers (bounded at 16 KB)
     let mut headers = HashMap::<String, String>::new();
     let mut header_bytes = 0usize;
     loop {
@@ -227,7 +251,6 @@ fn handle_client(
         }
     }
 
-    // Handle HTTP/1.1 Expect: 100-continue cleanly (iOS Safari / curl can send this for large files)
     if headers
         .get("expect")
         .map(|v| v.to_ascii_lowercase().contains("100-continue"))
@@ -298,18 +321,16 @@ fn handle_client(
                 .unwrap_or_else(|| "iphone_file.bin".to_string());
             let safe_name = sanitize_filename(&raw_name);
 
-            let now = Utc::now();
-            let folder = dest_dir
-                .join("iPhone Files")
-                .join(format!("{:04}-{:02}", now.year(), now.month()));
-            if let Err(e) = fs::create_dir_all(&folder) {
+            // Stage on destination volume first so we can read EXIF/MP4 capture date before sorting!
+            let staging = dest_dir.join(".jmi-staging");
+            if let Err(e) = fs::create_dir_all(&staging) {
                 let msg = format!(r#"{{"ok":false,"error":"Cannot create folder: {e}"}}"#);
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
             }
 
             let rand_id: u32 = rand::thread_rng().gen();
-            let part_path = folder.join(format!(".{safe_name}.{rand_id}.jmi-part"));
+            let part_path = staging.join(format!(".{safe_name}.{rand_id}.jmi-part"));
 
             let mut out = match File::create(&part_path) {
                 Ok(f) => f,
@@ -365,6 +386,36 @@ fn handle_client(
             drop(out);
             let _sha = hex::encode(hasher.finalize());
 
+            // Determine exact sorted folder using file type + EXIF/MP4 capture date (or today if plain doc)
+            let now = Utc::now();
+            let file_dt = extract_media_date(&part_path, now);
+            let local_dt = file_dt.with_timezone(&Local);
+            let kind = MediaKind::classify(&safe_name);
+            let category = kind.folder_name();
+
+            let (folder, rel_folder) = match layout {
+                FolderLayout::ArchiveTimeline => {
+                    let index = ArchiveIndex::scan(dest_dir, archive_start_year);
+                    let (f, r, _) = index.resolve_folder(dest_dir, category, local_dt.year(), local_dt.month());
+                    (f, r)
+                }
+                FolderLayout::YearMonth => {
+                    let y = format!("{:04}", local_dt.year());
+                    let ym = format!("{:04}-{:02}", local_dt.year(), local_dt.month());
+                    (dest_dir.join(&y).join(&ym), format!("{y}\\{ym}"))
+                }
+                FolderLayout::ByType | FolderLayout::OriginalFolders => {
+                    (dest_dir.join(category), category.to_string())
+                }
+            };
+
+            if let Err(e) = fs::create_dir_all(&folder) {
+                let _ = fs::remove_file(&part_path);
+                let msg = format!(r#"{{"ok":false,"error":"Cannot create folder: {e}"}}"#);
+                send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
+                return Ok(());
+            }
+
             let final_path = unique_dest_path(&folder.join(&safe_name));
             if let Err(e) = fs::rename(&part_path, &final_path) {
                 let _ = fs::remove_file(&part_path);
@@ -372,13 +423,13 @@ fn handle_client(
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
             }
+            let _ = fs::remove_dir(&staging);
 
-            // Record in activity log
             let mut manifest = SyncManifest::load(data_dir);
             let _ = manifest.record_activity(ActivityRecord {
                 timestamp: now,
                 source: "iPhone (Wi-Fi Files)".to_string(),
-                action: "Received file".to_string(),
+                action: format!("Sorted into {rel_folder}"),
                 item_count: 1,
                 bytes_moved: total_written,
                 bytes_freed: 0,
@@ -396,6 +447,7 @@ fn handle_client(
                 name: saved_name.clone(),
                 size: total_written,
                 saved_path: final_path,
+                relative_folder: rel_folder.clone(),
                 received_at: now,
             }));
             if let Some(ctx) = repaint_ctx {
@@ -403,8 +455,9 @@ fn handle_client(
             }
 
             let resp = format!(
-                r#"{{"ok":true,"name":"{}","size":{}}}"#,
+                r#"{{"ok":true,"name":"{}","folder":"{}","size":{}}}"#,
                 escape_json(&saved_name),
+                escape_json(&rel_folder),
                 total_written
             );
             send_response(&mut write_stream, 200, "application/json", resp.as_bytes());
@@ -529,7 +582,7 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
 </head>
 <body>
   <h1>JustMoveIt</h1>
-  <p>Send files, PDFs, ZIPs, or media straight to your Windows laptop over local Wi-Fi.</p>
+  <p>Send files, PDFs, ZIPs, or media straight into your sorted Windows archive over local Wi-Fi.</p>
 
   <div id="pinBox" class="card">
     <p style="margin-bottom:10px;color:#111;font-weight:600;">Enter the 6-digit PIN shown on your PC</p>
@@ -596,15 +649,15 @@ fileInput.onchange = async () => {{
     row.querySelector('.name').textContent = f.name;
     list.prepend(row);
     try {{
-      await uploadOne(f, pct => {{ bar.style.width = pct + '%'; }});
+      const res = await uploadOne(f, pct => {{ bar.style.width = pct + '%'; }});
       row.lastElementChild.className = 'ok';
-      row.lastElementChild.textContent = 'Saved';
+      row.lastElementChild.textContent = res.folder ? ('Saved → ' + res.folder) : 'Saved';
     }} catch (e) {{
       row.lastElementChild.className = 'err';
       row.lastElementChild.textContent = e.message || 'Failed';
     }}
   }}
-  statusEl.textContent = 'All done! Your files are saved on your PC.';
+  statusEl.textContent = 'All done! Your files are sorted in your PC archive.';
   bar.style.width = '100%';
   fileInput.value = '';
 }};

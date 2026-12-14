@@ -1,17 +1,19 @@
 # JustMoveIt
 
-Ultra-lightweight native Rust Windows 11 app for one-click iPhone photo, video, and file backup and storage cleanup.
+Ultra-lightweight native Rust Windows 11 app for one-click iPhone photo, video, and file organization, backup, and storage cleanup.
 
 ## Highlights
 - **Windows-only install**: Install once on Windows 11 — zero iTunes, zero Apple drivers, zero iPhone app needed.
-- **One-click USB Sync (Native WPD)**: Plug in your iPhone via USB, unlock, tap Trust, and click one button to either **Move & Free Space** or **Backup Only**.
-- **Verify-before-delete safety**: Every file streams to a temp file, computes SHA-256, flushes to disk, re-reads from disk to verify size + hash, and only then removes the original from your iPhone.
-- **Incremental dedup**: Tracks every synced file in an append-only manifest (`%LOCALAPPDATA%\JustMoveIt\manifest.jsonl`) so plugging in again only transfers new items.
-- **iPhone Files over Wi-Fi (Built-in QR Drop)**: Move PDFs, ZIPs, Voice Memos, and iOS Files app documents (which Apple hides from USB) via a local PIN-protected QR page on your Wi-Fi.
-- **Tiny footprint**: Single native Rust binary (~3–5 MB), minimal RAM, 0% idle CPU.
+- **Automatic Numbered Month Archive**: Auto-sorts Photos, Videos, and Files into chronological numbered folders (`Photos\03_March, 2024` … `24_December, 2025` … `37_January, 2027`), automatically reuses existing tagged folders like `11_November, 2024 (DONE)`, pairs `.AAE` edit sidecars with their photo/video, and auto-creates future months.
+- **Live Sorting Preview**: Shows exact destination folders and `+ NEW` badges before you click Go, plus disk-space safety checks and age filters (`All new`, `Keep this month on iPhone`, `Older than 30/90 days`).
+- **True Date Taken (EXIF + Video Atoms)**: Reads embedded EXIF `DateTimeOriginal` (JPEG/HEIC/PNG/DNG/WebP) and MP4/MOV `mvhd` creation timestamps so media lands in the right month even if file dates were altered.
+- **Verify-before-delete safety**: Every file streams to a staging `.jmi-part`, computes SHA-256, flushes with `sync_all()`, re-reads from disk to verify size + hash, logs to append-only manifest, and only then deletes from iPhone.
+- **Organize PC Folder**: Built-in tab to auto-sort any messy existing PC folder straight into your numbered archive with SHA-256 verification.
+- **iPhone Files over Wi-Fi (Built-in QR Drop)**: Move PDFs, ZIPs, Voice Memos, and iOS Files app documents (which Apple hides from USB) straight into your numbered archive via a local PIN-protected QR page.
+- **Comfort built in**: Keeps laptop awake during long transfers, optional gentle done chime, Light/Dark mode, 3.55 MB single native binary.
 
 ## Install
-- Run `dist\JustMoveIt-Setup-1.0.0.exe` (per-user installer, no admin prompt), **or**
+- Run `dist\JustMoveIt-Setup-1.1.0.exe` (per-user installer, no admin prompt), **or**
 - Run `JustMoveIt.exe --install` to install to `%LOCALAPPDATA%\Programs\JustMoveIt` and register a Windows Start Menu / Search shortcut.
 
 ## Build from source

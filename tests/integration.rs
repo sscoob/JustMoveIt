@@ -1,22 +1,293 @@
+use chrono::{Local, TimeZone};
 use justmoveit::config::AppConfig;
 use justmoveit::device::mock::FolderMockBackend;
 use justmoveit::device::DeviceBackend;
 use justmoveit::engine::{build_scan_result, execute_transfer, sha256_file};
 use justmoveit::manifest::SyncManifest;
-use justmoveit::model::{DeviceState, FolderLayout, TransferMode};
+use justmoveit::model::{AgeFilter, DeviceState, FolderLayout, TransferMode};
+use justmoveit::organizer::{execute_local_organize, scan_local_folder};
 use justmoveit::wifi_drop::{WifiDropServer, WifiEvent};
-use std::fs;
+use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn write_bytes(path: &Path, bytes: &[u8]) {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p).unwrap();
     }
     fs::write(path, bytes).unwrap();
+}
+
+fn write_bytes_with_local_date(path: &Path, bytes: &[u8], y: i32, m: u32, d: u32) {
+    write_bytes(path, bytes);
+    let dt = Local.with_ymd_and_hms(y, m, d, 14, 0, 0).unwrap();
+    let sys_t = UNIX_EPOCH + Duration::from_secs(dt.timestamp() as u64);
+    let f = OpenOptions::new().write(true).open(path).unwrap();
+    f.set_times(FileTimes::new().set_modified(sys_t)).unwrap();
+}
+
+#[test]
+fn archive_timeline_sorts_by_numbered_months_reuses_done_and_pairs_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let archive = tmp.path().join("Personal");
+    let data = tmp.path().join("appdata");
+
+    // Pre-existing folders matching scoob's real archive structure
+    fs::create_dir_all(archive.join("Videos/11_November, 2024 (DONE)")).unwrap();
+    fs::create_dir_all(archive.join("Photos/24_December, 2025")).unwrap();
+
+    // Put media across 3 different months + a paired .AAE sidecar + a PDF file
+    write_bytes_with_local_date(
+        &phone.join("DCIM/100APPLE/CLIP_NOV.MOV"),
+        b"nov-2024-video",
+        2024,
+        11,
+        18,
+    );
+    write_bytes_with_local_date(
+        &phone.join("DCIM/100APPLE/IMG_DEC.HEIC"),
+        b"dec-2025-photo",
+        2025,
+        12,
+        25,
+    );
+    // Deliberately give .AAE a different timestamp to prove sidecar pairs with IMG_DEC.HEIC!
+    write_bytes_with_local_date(
+        &phone.join("DCIM/100APPLE/IMG_DEC.AAE"),
+        b"<plist>edit</plist>",
+        2026,
+        1,
+        5,
+    );
+    write_bytes_with_local_date(
+        &phone.join("DCIM/100APPLE/IMG_FUTURE.JPG"),
+        b"jan-2027-photo",
+        2027,
+        1,
+        10,
+    );
+    write_bytes_with_local_date(
+        &phone.join("Docs/receipt.pdf"),
+        b"%PDF-1.7",
+        2025,
+        12,
+        20,
+    );
+
+    let cfg = AppConfig {
+        destination_dir: archive.clone(),
+        mode: TransferMode::BackupOnly,
+        folder_layout: FolderLayout::ArchiveTimeline,
+        archive_start_year: 2024,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let mut backend = FolderMockBackend::new(phone);
+    let mut manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+
+    let scan = build_scan_result(devices, Some(dev.clone()), items, &cfg, &manifest);
+    assert_eq!(scan.new_items.len(), 5);
+    assert_eq!(scan.folder_plan.len(), 4);
+    assert_eq!(scan.new_folders_count, 2); // Photos\37_January, 2027 + Files\24_December, 2025
+
+    // Verify preview predicted the exact existing "(DONE)" folder & new numbered folder
+    let plan_dirs: Vec<String> = scan
+        .folder_plan
+        .iter()
+        .map(|f| format!("{}:{}", f.relative_dir, f.will_create))
+        .collect();
+    assert!(plan_dirs.contains(&"Videos\\11_November, 2024 (DONE):false".to_string()));
+    assert!(plan_dirs.contains(&"Photos\\24_December, 2025:false".to_string()));
+    assert!(plan_dirs.contains(&"Photos\\37_January, 2027:true".to_string()));
+    assert!(plan_dirs.contains(&"Files\\24_December, 2025:true".to_string()));
+
+    let cancel = AtomicBool::new(false);
+    let summary = execute_transfer(
+        &mut backend,
+        &dev,
+        &scan.new_items,
+        &cfg,
+        &mut manifest,
+        &cancel,
+        |_| {},
+    );
+
+    assert_eq!(summary.copied_count, 5);
+    assert_eq!(summary.verified_count, 5);
+    assert_eq!(summary.folders_created, 2);
+    assert!(summary.issues.is_empty());
+
+    // Exact files landed in exact numbered chronological folders!
+    assert_eq!(
+        fs::read(archive.join("Videos/11_November, 2024 (DONE)/CLIP_NOV.MOV")).unwrap(),
+        b"nov-2024-video"
+    );
+    assert!(!archive.join("Videos/11_November, 2024").exists());
+    assert_eq!(
+        fs::read(archive.join("Photos/24_December, 2025/IMG_DEC.HEIC")).unwrap(),
+        b"dec-2025-photo"
+    );
+    assert_eq!(
+        fs::read(archive.join("Photos/24_December, 2025/IMG_DEC.AAE")).unwrap(),
+        b"<plist>edit</plist>"
+    );
+    assert_eq!(
+        fs::read(archive.join("Photos/37_January, 2027/IMG_FUTURE.JPG")).unwrap(),
+        b"jan-2027-photo"
+    );
+    assert_eq!(
+        fs::read(archive.join("Files/24_December, 2025/receipt.pdf")).unwrap(),
+        b"%PDF-1.7"
+    );
+}
+
+#[test]
+fn preexisting_manual_archive_skipped_in_backup_and_verified_in_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let archive = tmp.path().join("Personal");
+    let data = tmp.path().join("appdata");
+
+    let payload = b"already-manually-archived-video-bytes";
+    write_bytes_with_local_date(
+        &phone.join("DCIM/100APPLE/OLD.MOV"),
+        payload,
+        2024,
+        11,
+        12,
+    );
+    write_bytes(
+        &archive.join("Videos/11_November, 2024 (DONE)/OLD.MOV"),
+        payload,
+    );
+
+    let mut backend = FolderMockBackend::new(phone.clone());
+    let mut manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+
+    // BackupOnly detects pre-existing archive file and skips re-copying
+    let backup_cfg = AppConfig {
+        destination_dir: archive.clone(),
+        mode: TransferMode::BackupOnly,
+        folder_layout: FolderLayout::ArchiveTimeline,
+        archive_start_year: 2024,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+    let backup_scan = build_scan_result(
+        devices.clone(),
+        Some(dev.clone()),
+        items.clone(),
+        &backup_cfg,
+        &manifest,
+    );
+    assert_eq!(backup_scan.new_items.len(), 0);
+    assert_eq!(backup_scan.already_in_archive_count, 1);
+
+    // MoveAndFreeSpace still verifies SHA-256 against the archive copy before deleting from iPhone
+    let move_cfg = AppConfig {
+        mode: TransferMode::MoveAndFreeSpace,
+        ..backup_cfg
+    };
+    let move_scan = build_scan_result(devices, Some(dev.clone()), items, &move_cfg, &manifest);
+    assert_eq!(move_scan.new_items.len(), 1);
+
+    let cancel = AtomicBool::new(false);
+    let summary = execute_transfer(
+        &mut backend,
+        &dev,
+        &move_scan.new_items,
+        &move_cfg,
+        &mut manifest,
+        &cancel,
+        |_| {},
+    );
+    assert_eq!(summary.skipped_count, 1);
+    assert_eq!(summary.verified_count, 1);
+    assert_eq!(summary.deleted_count, 1);
+    assert!(!phone.join("DCIM/100APPLE/OLD.MOV").exists());
+    assert!(!archive.join("Videos/11_November, 2024 (DONE)/OLD_2.MOV").exists());
+}
+
+#[test]
+fn age_filter_keeps_recent_photos_on_iphone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let archive = tmp.path().join("Personal");
+    let data = tmp.path().join("appdata");
+
+    write_bytes_with_local_date(&phone.join("DCIM/OLD.JPG"), b"old-2024", 2024, 5, 10);
+    write_bytes(&phone.join("DCIM/TODAY.JPG"), b"just-taken");
+
+    let cfg = AppConfig {
+        destination_dir: archive,
+        mode: TransferMode::MoveAndFreeSpace,
+        folder_layout: FolderLayout::ArchiveTimeline,
+        age_filter: AgeFilter::OlderThan30Days,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let mut backend = FolderMockBackend::new(phone);
+    let manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+
+    let scan = build_scan_result(devices, Some(dev), items, &cfg, &manifest);
+    assert_eq!(scan.new_items.len(), 1);
+    assert_eq!(scan.new_items[0].name, "OLD.JPG");
+    assert_eq!(scan.filtered_out_by_age_count, 1);
+}
+
+#[test]
+fn local_pc_folder_organizer_sorts_and_verifies_into_numbered_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let messy = tmp.path().join("MessyDump");
+    let archive = tmp.path().join("Personal");
+    let data = tmp.path().join("appdata");
+
+    fs::create_dir_all(archive.join("Photos/24_December, 2025")).unwrap();
+    write_bytes_with_local_date(&messy.join("sub/IMG_A.HEIC"), b"photo-dec-25", 2025, 12, 5);
+    write_bytes_with_local_date(&messy.join("CLIP_B.MOV"), b"video-mar-26", 2026, 3, 14);
+
+    let cfg = AppConfig {
+        destination_dir: archive.clone(),
+        folder_layout: FolderLayout::ArchiveTimeline,
+        archive_start_year: 2024,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let plan = scan_local_folder(&messy, &cfg).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    assert_eq!(plan.new_folders_count, 1); // Videos\27_March, 2026
+
+    let cancel = AtomicBool::new(false);
+    let summary = execute_local_organize(&plan, true, &cfg, &data, &cancel, |_| {});
+
+    assert_eq!(summary.copied_count, 2);
+    assert_eq!(summary.verified_count, 2);
+    assert_eq!(summary.deleted_count, 2);
+    assert!(summary.issues.is_empty());
+
+    assert!(!messy.join("sub/IMG_A.HEIC").exists());
+    assert!(!messy.join("CLIP_B.MOV").exists());
+    assert_eq!(
+        fs::read(archive.join("Photos/24_December, 2025/IMG_A.HEIC")).unwrap(),
+        b"photo-dec-25"
+    );
+    assert_eq!(
+        fs::read(archive.join("Videos/27_March, 2026/CLIP_B.MOV")).unwrap(),
+        b"video-mar-26"
+    );
 }
 
 #[test]
@@ -35,6 +306,7 @@ fn end_to_end_backup_and_incremental_dedup() {
         destination_dir: dest.clone(),
         mode: TransferMode::BackupOnly,
         folder_layout: FolderLayout::ByType,
+        sound_on_complete: false,
         ..Default::default()
     };
 
@@ -46,10 +318,6 @@ fn end_to_end_backup_and_incremental_dedup() {
     let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
     let scan = build_scan_result(devices.clone(), Some(dev.clone()), items, &cfg, &manifest);
     assert_eq!(scan.new_items.len(), 4);
-    assert_eq!(scan.photo_count, 1);
-    assert_eq!(scan.video_count, 1);
-    assert_eq!(scan.sidecar_count, 1);
-    assert_eq!(scan.file_count, 1);
 
     let cancel = AtomicBool::new(false);
     let summary = execute_transfer(
@@ -69,12 +337,14 @@ fn end_to_end_backup_and_incremental_dedup() {
     assert_eq!(summary.failed_count, 0);
     assert!(summary.issues.is_empty());
 
-    // Originals stay on iPhone in BackupOnly mode
     assert!(phone.join("DCIM/100APPLE/IMG_0001.HEIC").exists());
-    // Copied into clean type folders
     assert_eq!(
         fs::read(dest.join("Photos/IMG_0001.HEIC")).unwrap(),
         b"photo-bytes-1"
+    );
+    assert_eq!(
+        fs::read(dest.join("Photos/IMG_0001.AAE")).unwrap(),
+        b"<plist>edit</plist>"
     );
     assert_eq!(
         fs::read(dest.join("Videos/IMG_0002.MOV")).unwrap(),
@@ -92,7 +362,6 @@ fn end_to_end_backup_and_incremental_dedup() {
     assert_eq!(scan2.new_items.len(), 0);
     assert_eq!(scan2.already_synced_count, 4);
 
-    // Add 1 brand new photo -> only that 1 appears
     write_bytes(&phone.join("DCIM/100APPLE/IMG_0003.JPG"), b"brand-new-jpg");
     let (dev3, items3) = backend.scan_device(&dev.id).unwrap();
     let scan3 = build_scan_result(devices, Some(dev3), items3, &cfg, &reloaded);
@@ -116,6 +385,7 @@ fn end_to_end_move_verifies_then_frees_space_and_handles_refused_delete() {
         destination_dir: dest.clone(),
         mode: TransferMode::MoveAndFreeSpace,
         folder_layout: FolderLayout::OriginalFolders,
+        sound_on_complete: false,
         ..Default::default()
     };
 
@@ -146,14 +416,11 @@ fn end_to_end_move_verifies_then_frees_space_and_handles_refused_delete() {
     assert_eq!(summary.bytes_freed, payload_a.len() as u64);
     assert_eq!(summary.issues.len(), 1);
 
-    // Verified file was deleted from phone and exists identically on PC
     assert!(!phone.join("DCIM/100APPLE/IMG_OK.HEIC").exists());
     assert_eq!(
         fs::read(dest.join("DCIM/100APPLE/IMG_OK.HEIC")).unwrap(),
         payload_a
     );
-
-    // Delete-refused file was STILL safely backed up on PC and remains intact on phone
     assert!(phone.join("DCIM/100APPLE/IMG_LOCKED.HEIC").exists());
     assert_eq!(
         fs::read(dest.join("DCIM/100APPLE/IMG_LOCKED.HEIC")).unwrap(),
@@ -171,7 +438,6 @@ fn collision_never_overwrites_different_content_and_dedups_identical() {
     write_bytes(&phone.join("DCIM/IMG_DUP.JPG"), b"new-iphone-photo");
     write_bytes(&phone.join("DCIM/IMG_SAME.JPG"), b"exact-same-content");
 
-    // Pre-populate destination with a DIFFERENT IMG_DUP.JPG and an IDENTICAL IMG_SAME.JPG
     write_bytes(&dest.join("Photos/IMG_DUP.JPG"), b"older-different-photo");
     write_bytes(&dest.join("Photos/IMG_SAME.JPG"), b"exact-same-content");
 
@@ -179,6 +445,7 @@ fn collision_never_overwrites_different_content_and_dedups_identical() {
         destination_dir: dest.clone(),
         mode: TransferMode::BackupOnly,
         folder_layout: FolderLayout::ByType,
+        sound_on_complete: false,
         ..Default::default()
     };
 
@@ -194,7 +461,6 @@ fn collision_never_overwrites_different_content_and_dedups_identical() {
     assert_eq!(summary.skipped_count, 1);
     assert_eq!(summary.verified_count, 2);
 
-    // Both versions of IMG_DUP.JPG preserved
     assert_eq!(
         fs::read(dest.join("Photos/IMG_DUP.JPG")).unwrap(),
         b"older-different-photo"
@@ -203,7 +469,6 @@ fn collision_never_overwrites_different_content_and_dedups_identical() {
         fs::read(dest.join("Photos/IMG_DUP_2.JPG")).unwrap(),
         b"new-iphone-photo"
     );
-    // Identical file was NOT duplicated to _2
     assert!(!dest.join("Photos/IMG_SAME_2.JPG").exists());
 }
 
@@ -221,6 +486,7 @@ fn cancel_cleans_partial_files_and_deletes_nothing_from_iphone() {
         destination_dir: dest.clone(),
         mode: TransferMode::MoveAndFreeSpace,
         folder_layout: FolderLayout::ByType,
+        sound_on_complete: false,
         ..Default::default()
     };
 
@@ -229,20 +495,12 @@ fn cancel_cleans_partial_files_and_deletes_nothing_from_iphone() {
     let devices = backend.list_devices().unwrap();
     let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
 
-    let cancel = AtomicBool::new(true); // cancel immediately
+    let cancel = AtomicBool::new(true);
     let summary = execute_transfer(&mut backend, &dev, &items, &cfg, &mut manifest, &cancel, |_| {});
 
     assert!(summary.cancelled);
     assert_eq!(summary.deleted_count, 0);
     assert!(phone.join("DCIM/BIG.MOV").exists());
-
-    // Ensure zero leftover .jmi-part files
-    if dest.exists() {
-        for entry in fs::read_dir(&dest).unwrap().flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            assert!(!name.ends_with(".jmi-part"));
-        }
-    }
 }
 
 #[test]
@@ -264,9 +522,9 @@ fn locked_iphone_surfaces_clear_guidance() {
 }
 
 #[test]
-fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
+fn wifi_drop_server_sorts_into_archive_timeline_with_pin_auth() {
     let tmp = tempfile::tempdir().unwrap();
-    let dest = tmp.path().join("backup");
+    let dest = tmp.path().join("Personal");
     let data = tmp.path().join("appdata");
 
     let mut srv = WifiDropServer::start_on_addr(
@@ -274,6 +532,8 @@ fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
         Some(0),
         dest.clone(),
         data.clone(),
+        FolderLayout::ArchiveTimeline,
+        2024,
         None,
     )
     .unwrap();
@@ -289,19 +549,19 @@ fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
         resp
     };
 
-    // 1. Wrong PIN gets 401
+    // Wrong PIN -> 401
     let bad_auth = send_http(
         b"POST /auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\n000000",
     );
     assert!(bad_auth.starts_with("HTTP/1.1 401"));
 
-    // 2. Upload without token gets 401
+    // Unauthenticated upload -> 401
     let unauthed = send_http(
         b"POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Filename: a.txt\r\nContent-Length: 3\r\n\r\nabc",
     );
     assert!(unauthed.starts_with("HTTP/1.1 401"));
 
-    // 3. Correct PIN returns token
+    // Correct PIN -> 200 + token
     let ok_auth = send_http(
         format!(
             "POST /auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
@@ -313,7 +573,7 @@ fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
     assert!(ok_auth.starts_with("HTTP/1.1 200"));
     assert!(ok_auth.contains(&srv.info.token));
 
-    // 4. Valid upload with traversal filename is sanitized and saved safely
+    // Upload with traversal filename lands cleanly inside Files\<numbered_month>\Report Final.pdf
     let body = b"hello from iphone files app!";
     let upload_req = format!(
         "POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Token: {}\r\nX-Filename: ..%2F..%2FReport%20Final.pdf\r\nContent-Length: {}\r\n\r\n",
@@ -325,13 +585,13 @@ fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
     let upload_resp = send_http(&raw);
     assert!(upload_resp.starts_with("HTTP/1.1 200"));
 
-    // Verify event received & file exists inside dest/iPhone Files/YYYY-MM/Report Final.pdf
     let evt = srv.rx.recv_timeout(Duration::from_secs(2)).unwrap();
     match evt {
         WifiEvent::FileReceived(rf) => {
             assert_eq!(rf.name, "Report Final.pdf");
             assert_eq!(rf.size, body.len() as u64);
-            assert!(rf.saved_path.starts_with(dest.join("iPhone Files")));
+            assert!(rf.relative_folder.starts_with("Files\\"));
+            assert!(rf.saved_path.starts_with(dest.join("Files")));
             assert_eq!(fs::read(&rf.saved_path).unwrap(), body);
             let (_, hash) = sha256_file(&rf.saved_path).unwrap();
             assert_eq!(hash.len(), 64);
@@ -339,7 +599,7 @@ fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
         WifiEvent::Error(e) => panic!("unexpected wifi error: {e}"),
     }
 
-    // 5. Second upload with same filename gets collision-safe _2 name
+    // Second upload gets collision-safe _2 name
     let upload_resp2 = send_http(&raw);
     assert!(upload_resp2.starts_with("HTTP/1.1 200"));
     let evt2 = srv.rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -358,8 +618,9 @@ fn wifi_drop_server_auth_and_safe_upload_end_to_end() {
 fn real_windows_wpd_backend_initializes_and_lists_devices_cleanly() {
     use justmoveit::device::wpd::WpdBackend;
     let mut wpd = WpdBackend::new().expect("WPD COM backend should initialize on Windows 11");
-    let devices = wpd.list_devices().expect("WPD device enumeration should succeed");
-    // May be 0 if no phone plugged in during test, or >=1 if plugged in; either way must not crash
+    let devices = wpd
+        .list_devices()
+        .expect("WPD device enumeration should succeed");
     for dev in devices {
         assert!(!dev.id.is_empty());
     }

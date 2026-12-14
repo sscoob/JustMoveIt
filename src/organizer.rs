@@ -1,0 +1,402 @@
+use crate::archive::{extract_media_date, ArchiveIndex};
+use crate::config::AppConfig;
+use crate::engine::{
+    build_sidecar_pair_map, effective_category_and_date, item_enabled, resolve_item_destination,
+    resolve_unique_or_identical, sha256_file,
+};
+use crate::manifest::SyncManifest;
+use crate::model::{
+    ActivityRecord, DeviceItem, FolderPlanEntry, MediaKind, TransferMode, TransferProgress,
+    TransferSummary,
+};
+use crate::system::{play_done_chime, KeepAwakeGuard};
+use chrono::{DateTime, Utc};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, FileTimes};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct LocalOrganizeItem {
+    pub source_path: PathBuf,
+    pub device_item: DeviceItem,
+    pub planned_dest: PathBuf,
+    pub planned_rel_dir: String,
+    pub will_create_folder: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalOrganizePlan {
+    pub source_dir: PathBuf,
+    pub items: Vec<LocalOrganizeItem>,
+    pub folder_plan: Vec<FolderPlanEntry>,
+    pub new_folders_count: usize,
+    pub total_bytes: u64,
+    pub photo_count: usize,
+    pub video_count: usize,
+    pub file_count: usize,
+    pub sidecar_count: usize,
+}
+
+/// Scans any messy PC folder (e.g. Downloads or an old dump) and plans exact chronological sorting
+/// into the user's archive structure using true EXIF / MP4 dates!
+pub fn scan_local_folder(source_dir: &Path, cfg: &AppConfig) -> Result<LocalOrganizePlan, String> {
+    if !source_dir.exists() || !source_dir.is_dir() {
+        return Err(format!("Folder does not exist: {}", source_dir.display()));
+    }
+
+    let canon_dest = fs::canonicalize(&cfg.destination_dir).ok();
+    let mut raw_entries: Vec<(PathBuf, DeviceItem)> = Vec::new();
+    walk_local_dir(source_dir, source_dir, canon_dest.as_deref(), &mut raw_entries)?;
+
+    let all_device_items: Vec<DeviceItem> = raw_entries.iter().map(|(_, d)| d.clone()).collect();
+    let sidecar_pairs = build_sidecar_pair_map(&all_device_items);
+    let archive_index = ArchiveIndex::scan(&cfg.destination_dir, cfg.archive_start_year);
+
+    let mut plan = LocalOrganizePlan {
+        source_dir: source_dir.to_path_buf(),
+        ..LocalOrganizePlan::default()
+    };
+    let mut folder_map: BTreeMap<String, FolderPlanEntry> = BTreeMap::new();
+
+    for (src_path, item) in raw_entries {
+        if !item_enabled(item.kind, cfg) {
+            continue;
+        }
+        let (eff_cat, eff_date) = effective_category_and_date(&item, &sidecar_pairs);
+        let (dest_file, rel_dir, will_create) = resolve_item_destination(
+            &cfg.destination_dir,
+            &item,
+            eff_cat,
+            eff_date,
+            cfg.folder_layout,
+            &archive_index,
+        );
+
+        // Never plan moving a file onto itself
+        if fs::canonicalize(&src_path).ok() == fs::canonicalize(&dest_file).ok() {
+            continue;
+        }
+
+        match item.kind {
+            MediaKind::Photo => plan.photo_count += 1,
+            MediaKind::Video => plan.video_count += 1,
+            MediaKind::File => plan.file_count += 1,
+            MediaKind::Sidecar => plan.sidecar_count += 1,
+        }
+        plan.total_bytes = plan.total_bytes.saturating_add(item.size);
+
+        let full_dir = dest_file
+            .parent()
+            .unwrap_or(&cfg.destination_dir)
+            .to_path_buf();
+        let entry = folder_map.entry(rel_dir.clone()).or_insert_with(|| FolderPlanEntry {
+            relative_dir: rel_dir.clone(),
+            full_path: full_dir,
+            will_create,
+            item_count: 0,
+            total_bytes: 0,
+            photo_count: 0,
+            video_count: 0,
+            file_count: 0,
+            sidecar_count: 0,
+        });
+        entry.item_count += 1;
+        entry.total_bytes = entry.total_bytes.saturating_add(item.size);
+        match item.kind {
+            MediaKind::Photo => entry.photo_count += 1,
+            MediaKind::Video => entry.video_count += 1,
+            MediaKind::File => entry.file_count += 1,
+            MediaKind::Sidecar => entry.sidecar_count += 1,
+        }
+
+        plan.items.push(LocalOrganizeItem {
+            source_path: src_path,
+            device_item: item,
+            planned_dest: dest_file,
+            planned_rel_dir: rel_dir,
+            will_create_folder: will_create,
+        });
+    }
+
+    let folders: Vec<FolderPlanEntry> = folder_map.into_values().collect();
+    plan.new_folders_count = folders.iter().filter(|f| f.will_create).count();
+    plan.folder_plan = folders;
+    Ok(plan)
+}
+
+fn walk_local_dir(
+    root: &Path,
+    current: &Path,
+    skip_dest: Option<&Path>,
+    out: &mut Vec<(PathBuf, DeviceItem)>,
+) -> Result<(), String> {
+    if let Some(dest) = skip_dest {
+        if fs::canonicalize(current).ok().as_deref() == Some(dest) {
+            return Ok(());
+        }
+    }
+
+    let entries = fs::read_dir(current)
+        .map_err(|e| format!("Failed reading folder {}: {e}", current.display()))?;
+    let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
+    sorted.sort_by_key(|e| e.file_name());
+
+    for entry in sorted {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name.ends_with(".jmi-part") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_local_dir(root, &path, skip_dest, out)?;
+        } else if meta.is_file() {
+            let rel_folder = path
+                .parent()
+                .and_then(|p| p.strip_prefix(root).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let fallback_dt = meta
+                .modified()
+                .or_else(|_| meta.created())
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(|_| Utc::now());
+            let true_date = extract_media_date(&path, fallback_dt);
+
+            let item = DeviceItem {
+                object_id: path.to_string_lossy().to_string(),
+                persistent_id: String::new(),
+                kind: MediaKind::classify(&name),
+                name,
+                relative_folder: rel_folder,
+                size: meta.len(),
+                created_at: true_date,
+                can_delete: true,
+            };
+            out.push((path, item));
+        }
+    }
+
+    Ok(())
+}
+
+/// Executes a local PC folder organization plan with full SHA-256 verification before any source removal.
+pub fn execute_local_organize(
+    plan: &LocalOrganizePlan,
+    move_files: bool,
+    cfg: &AppConfig,
+    data_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(TransferProgress),
+) -> TransferSummary {
+    let total_items = plan.items.len();
+    let total_bytes = plan.total_bytes;
+    let start_time = Instant::now();
+    let _awake = if cfg.keep_awake {
+        Some(KeepAwakeGuard::acquire())
+    } else {
+        None
+    };
+
+    let mode = if move_files {
+        TransferMode::MoveAndFreeSpace
+    } else {
+        TransferMode::BackupOnly
+    };
+
+    let mut summary = TransferSummary {
+        mode,
+        copied_count: 0,
+        verified_count: 0,
+        deleted_count: 0,
+        skipped_count: 0,
+        failed_count: 0,
+        delete_failed_count: 0,
+        folders_created: 0,
+        bytes_copied: 0,
+        bytes_freed: 0,
+        cancelled: false,
+        destination: cfg.destination_dir.clone(),
+        issues: Vec::new(),
+        finished_at: Utc::now(),
+    };
+
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut bytes_done = 0u64;
+
+    for (idx, item) in plan.items.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            break;
+        }
+
+        let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
+        on_progress(TransferProgress {
+            current_index: idx + 1,
+            total_items,
+            bytes_done,
+            total_bytes,
+            current_file: item.device_item.name.clone(),
+            current_folder: item.planned_rel_dir.clone(),
+            stage: if move_files { "Moving" } else { "Sorting" }.to_string(),
+            speed_bytes_per_sec: bytes_done as f64 / elapsed,
+            verified_count: summary.verified_count,
+            freed_bytes: summary.bytes_freed,
+        });
+
+        let Some(parent) = item.planned_dest.parent() else {
+            summary.failed_count += 1;
+            continue;
+        };
+        let existed = parent.exists();
+        if let Err(e) = fs::create_dir_all(parent) {
+            summary.failed_count += 1;
+            summary
+                .issues
+                .push(format!("{}: cannot create folder ({e})", item.device_item.name));
+            continue;
+        }
+        if !existed && created_dirs.insert(parent.to_path_buf()) {
+            summary.folders_created += 1;
+        }
+
+        let (src_size, src_sha) = match sha256_file(&item.source_path) {
+            Ok(v) => v,
+            Err(e) => {
+                summary.failed_count += 1;
+                summary.issues.push(format!("{}: {e}", item.device_item.name));
+                continue;
+            }
+        };
+
+        let target_path = match resolve_unique_or_identical(&item.planned_dest, src_size, &src_sha) {
+            Ok(Some(dest)) => {
+                let part = parent.join(format!(".{}.{idx}.jmi-part", item.device_item.name));
+                if let Err(e) = copy_stream_cancellable(&item.source_path, &part, cancel) {
+                    let _ = fs::remove_file(&part);
+                    if cancel.load(Ordering::Relaxed) {
+                        summary.cancelled = true;
+                        break;
+                    }
+                    summary.failed_count += 1;
+                    summary.issues.push(format!("{}: {e}", item.device_item.name));
+                    continue;
+                }
+                if let Err(e) = fs::rename(&part, &dest) {
+                    let _ = fs::remove_file(&part);
+                    summary.failed_count += 1;
+                    summary.issues.push(format!("{}: finalize failed ({e})", item.device_item.name));
+                    continue;
+                }
+                let secs = item.device_item.created_at.timestamp().max(0) as u64;
+                if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                        let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+                    }
+                }
+                summary.copied_count += 1;
+                summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
+                dest
+            }
+            Ok(None) => {
+                summary.skipped_count += 1;
+                item.planned_dest.clone()
+            }
+            Err(e) => {
+                summary.failed_count += 1;
+                summary.issues.push(format!("{}: {e}", item.device_item.name));
+                continue;
+            }
+        };
+
+        bytes_done = bytes_done.saturating_add(src_size);
+
+        // Verify SHA-256 on destination disk before removing source!
+        let verified = match sha256_file(&target_path) {
+            Ok((dsize, dsha)) if dsize == src_size && dsha == src_sha => {
+                summary.verified_count += 1;
+                true
+            }
+            _ => {
+                summary.failed_count += 1;
+                summary.issues.push(format!(
+                    "{}: verification mismatch; original kept untouched",
+                    item.device_item.name
+                ));
+                false
+            }
+        };
+
+        if verified && move_files {
+            match fs::remove_file(&item.source_path) {
+                Ok(()) => {
+                    summary.deleted_count += 1;
+                    summary.bytes_freed = summary.bytes_freed.saturating_add(src_size);
+                }
+                Err(e) => {
+                    summary.delete_failed_count += 1;
+                    summary.issues.push(format!(
+                        "{}: sorted safely, could not delete source ({e})",
+                        item.device_item.name
+                    ));
+                }
+            }
+        }
+    }
+
+    summary.finished_at = Utc::now();
+    if summary.copied_count > 0 || summary.deleted_count > 0 {
+        let mut manifest = SyncManifest::load(data_dir);
+        let _ = manifest.record_activity(ActivityRecord {
+            timestamp: summary.finished_at,
+            source: format!(
+                "PC Folder ({})",
+                plan.source_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Local")
+            ),
+            action: if move_files {
+                "Organized & moved"
+            } else {
+                "Organized & copied"
+            }
+            .to_string(),
+            item_count: summary.copied_count.max(summary.deleted_count),
+            bytes_moved: summary.bytes_copied,
+            bytes_freed: summary.bytes_freed,
+            destination: cfg.destination_dir.to_string_lossy().to_string(),
+            warnings: summary.issues.len(),
+        });
+        if cfg.sound_on_complete && !summary.cancelled {
+            play_done_chime();
+        }
+    }
+
+    summary
+}
+
+fn copy_stream_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    let mut r = File::open(src).map_err(|e| format!("Cannot read source: {e}"))?;
+    let mut w = File::create(dst).map_err(|e| format!("Cannot write destination: {e}"))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled by user".to_string());
+        }
+        let n = r.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        w.write_all(&buf[..n])
+            .map_err(|e| format!("Write error: {e}"))?;
+    }
+    w.flush().map_err(|e| format!("Flush error: {e}"))?;
+    w.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    Ok(())
+}

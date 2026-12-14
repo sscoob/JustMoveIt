@@ -1,0 +1,417 @@
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone, Utc};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+pub const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+pub fn month_name(month: u32) -> &'static str {
+    MONTH_NAMES
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("January")
+}
+
+/// Parses a numbered month folder name like:
+/// - "03_March, 2024"
+/// - "24_December, 2025"
+/// - "11_November, 2024 (DONE)"
+/// - "105_September, 2032"
+///
+/// Returns `(sequence_number, year, month)`.
+pub fn parse_numbered_month_folder(name: &str) -> Option<(i32, i32, u32)> {
+    let trimmed = name.trim();
+    let (prefix, rest) = trimmed.split_once('_')?;
+    let seq: i32 = prefix.trim().parse().ok()?;
+    if seq <= 0 {
+        return None;
+    }
+
+    let rest_trim = rest.trim_start();
+    let mut matched_month: Option<(u32, &str)> = None;
+    for (idx, mname) in MONTH_NAMES.iter().enumerate() {
+        if rest_trim.len() >= mname.len()
+            && rest_trim[..mname.len()].eq_ignore_ascii_case(mname)
+        {
+            matched_month = Some(((idx + 1) as u32, &rest_trim[mname.len()..]));
+            break;
+        }
+    }
+    let (month, after_month) = matched_month?;
+
+    let year_part = after_month
+        .trim_start_matches(|c: char| c == ',' || c.is_whitespace() || c == '-' || c == '_');
+    let digits: String = year_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() != 4 {
+        return None;
+    }
+    let year: i32 = digits.parse().ok()?;
+    if !(1970..=2150).contains(&year) {
+        return None;
+    }
+
+    Some((seq, year, month))
+}
+
+/// Index of an archive root (e.g. `D:\My Iphone Archive\Personal`) containing `Photos`, `Videos`, `Files`.
+/// Discovers existing numbered folders (including user-tagged ones like `11_November, 2024 (DONE)`)
+/// and infers the exact numbering anchor so new folders seamlessly continue the sequence.
+#[derive(Debug, Clone)]
+pub struct ArchiveIndex {
+    /// Per-category map: category folder ("Photos" | "Videos" | "Files") -> ((year, month) -> existing folder name)
+    existing_by_cat: HashMap<String, HashMap<(i32, u32), String>>,
+    /// Global sequence offset: `seq = (year * 12 + month) + anchor_offset`.
+    /// Default for start_year 2024: `-(2024 * 12)` so Jan 2024 = 1, Dec 2025 = 24, Dec 2026 = 36.
+    anchor_offset: i32,
+    pub detected_existing_folders: usize,
+}
+
+impl ArchiveIndex {
+    pub fn scan(base_dir: &Path, fallback_start_year: i32) -> Self {
+        let mut existing_by_cat: HashMap<String, HashMap<(i32, u32), String>> = HashMap::new();
+        let mut offset_counts: HashMap<i32, usize> = HashMap::new();
+        let mut total_detected = 0usize;
+
+        for cat in ["Photos", "Videos", "Files"] {
+            let cat_dir = base_dir.join(cat);
+            let mut map: HashMap<(i32, u32), String> = HashMap::new();
+            if let Ok(entries) = fs::read_dir(&cat_dir) {
+                let mut names: Vec<String> = entries
+                    .filter_map(Result::ok)
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect();
+                names.sort();
+
+                for name in names {
+                    if let Some((seq, year, month)) = parse_numbered_month_folder(&name) {
+                        let offset = seq - (year * 12 + month as i32);
+                        *offset_counts.entry(offset).or_insert(0) += 1;
+                        // Prefer keeping the first/canonical or tagged folder for this (year, month)
+                        map.entry((year, month)).or_insert(name);
+                        total_detected += 1;
+                    }
+                }
+            }
+            existing_by_cat.insert(cat.to_string(), map);
+        }
+
+        let anchor_offset = offset_counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(offset, _)| offset)
+            .unwrap_or(-(fallback_start_year * 12));
+
+        Self {
+            existing_by_cat,
+            anchor_offset,
+            detected_existing_folders: total_detected,
+        }
+    }
+
+    /// Returns the exact numbered folder name for `(category, year, month)`.
+    /// Reuses an existing folder (such as `11_November, 2024 (DONE)`) if one already exists!
+    pub fn folder_name_for(&self, category: &str, year: i32, month: u32) -> (String, bool) {
+        if let Some(cat_map) = self.existing_by_cat.get(category) {
+            if let Some(existing) = cat_map.get(&(year, month)) {
+                return (existing.clone(), false);
+            }
+        }
+
+        let seq = (year * 12 + month as i32) + self.anchor_offset;
+        let name = if seq >= 1 {
+            format!("{:02}_{}, {}", seq, month_name(month), year)
+        } else {
+            // Dates older than start year sort cleanly ABOVE 01_January at the very top
+            format!("00_{:04}-{:02}_{}", year, month, month_name(month))
+        };
+        (name, true)
+    }
+
+    /// Returns `(full_folder_path, relative_display_path, will_be_created)`.
+    pub fn resolve_folder(
+        &self,
+        base_dir: &Path,
+        category: &str,
+        year: i32,
+        month: u32,
+    ) -> (PathBuf, String, bool) {
+        let (folder_name, is_new_in_index) = self.folder_name_for(category, year, month);
+        let full = base_dir.join(category).join(&folder_name);
+        let rel = format!("{category}\\{folder_name}");
+        let will_create = is_new_in_index && !full.exists();
+        (full, rel, will_create)
+    }
+
+    /// Returns the inferred start year (where month `01` = January of that year).
+    pub fn inferred_start_year(&self) -> i32 {
+        (-self.anchor_offset).div_euclid(12)
+    }
+}
+
+/// Ensures numbered month folders exist from `(start_year, start_month)` through `(end_year, end_month)`
+/// for Photos, Videos, and Files without ever duplicating existing tagged folders like `(DONE)`.
+/// Returns number of newly created folders.
+pub fn precreate_month_folders(
+    base_dir: &Path,
+    start_year: i32,
+    start_month: u32,
+    end_year: i32,
+    end_month: u32,
+    categories: &[&str],
+) -> Result<usize, String> {
+    let index = ArchiveIndex::scan(base_dir, start_year);
+    let mut created = 0usize;
+
+    let mut y = start_year;
+    let mut m = start_month.clamp(1, 12);
+    let end_key = end_year * 12 + end_month.clamp(1, 12) as i32;
+
+    while y * 12 + m as i32 <= end_key {
+        for &cat in categories {
+            let (full, _, will_create) = index.resolve_folder(base_dir, cat, y, m);
+            if will_create || !full.exists() {
+                fs::create_dir_all(&full)
+                    .map_err(|e| format!("Failed creating {}: {e}", full.display()))?;
+                created += 1;
+            }
+        }
+        if m == 12 {
+            y += 1;
+            m = 1;
+        } else {
+            m += 1;
+        }
+    }
+
+    Ok(created)
+}
+
+/// Extracts the true capture date from a local photo (EXIF DateTimeOriginal for JPEG/HEIC/PNG/TIFF/WebP/DNG)
+/// or video (QuickTime/MP4 `mvhd` atom creation time), falling back to `fallback`.
+pub fn extract_media_date(path: &Path, fallback: DateTime<Utc>) -> DateTime<Utc> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    match ext.as_str() {
+        "jpg" | "jpeg" | "heic" | "heif" | "tif" | "tiff" | "png" | "webp" | "dng" | "avif" => {
+            if let Some(dt) = read_exif_datetime(path) {
+                return dt;
+            }
+        }
+        "mov" | "mp4" | "m4v" | "3gp" => {
+            if let Some(dt) = read_mp4_mvhd_datetime(path) {
+                return dt;
+            }
+        }
+        _ => {}
+    }
+
+    fallback
+}
+
+fn read_exif_datetime(path: &Path) -> Option<DateTime<Utc>> {
+    let file = File::open(path).ok()?;
+    let mut bufreader = BufReader::new(file);
+    let exif = exif::Reader::new().read_from_container(&mut bufreader).ok()?;
+
+    for tag in [
+        exif::Tag::DateTimeOriginal,
+        exif::Tag::DateTimeDigitized,
+        exif::Tag::DateTime,
+    ] {
+        if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
+            let s = field.display_value().to_string();
+            if let Some(dt) = parse_exif_date_string(&s) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+fn parse_exif_date_string(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim().trim_matches('"');
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y:%m:%d %H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            let local_dt = Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|| Utc.from_utc_datetime(&ndt));
+            return Some(local_dt);
+        }
+    }
+    None
+}
+
+/// Reads the QuickTime / ISO-BMFF `moov -> mvhd` creation timestamp (seconds since 1904-01-01 UTC).
+fn read_mp4_mvhd_datetime(path: &Path) -> Option<DateTime<Utc>> {
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    find_mvhd_in_range(&mut f, 0, file_len, 0)
+}
+
+fn find_mvhd_in_range(
+    f: &mut File,
+    start: u64,
+    end: u64,
+    depth: usize,
+) -> Option<DateTime<Utc>> {
+    if depth > 4 || start + 8 > end {
+        return None;
+    }
+
+    let mut pos = start;
+    let mut hdr = [0u8; 8];
+    while pos + 8 <= end {
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        f.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = &hdr[4..8];
+
+        let (box_size, header_len) = if size32 == 1 {
+            if pos + 16 > end {
+                return None;
+            }
+            let mut ext = [0u8; 8];
+            f.read_exact(&mut ext).ok()?;
+            (u64::from_be_bytes(ext), 16u64)
+        } else if size32 == 0 {
+            (end - pos, 8u64)
+        } else {
+            (size32, 8u64)
+        };
+
+        if box_size < header_len || pos + box_size > end {
+            return None;
+        }
+
+        if kind == b"moov" {
+            if let Some(dt) = find_mvhd_in_range(f, pos + header_len, pos + box_size, depth + 1) {
+                return Some(dt);
+            }
+        } else if kind == b"mvhd" {
+            let payload_start = pos + header_len;
+            if payload_start + 12 <= pos + box_size {
+                f.seek(SeekFrom::Start(payload_start)).ok()?;
+                let mut version_flags = [0u8; 4];
+                f.read_exact(&mut version_flags).ok()?;
+                let version = version_flags[0];
+                let qt_secs: u64 = if version == 1 {
+                    let mut b8 = [0u8; 8];
+                    f.read_exact(&mut b8).ok()?;
+                    u64::from_be_bytes(b8)
+                } else {
+                    let mut b4 = [0u8; 4];
+                    f.read_exact(&mut b4).ok()?;
+                    u32::from_be_bytes(b4) as u64
+                };
+                // Seconds between 1904-01-01 and 1970-01-01
+                const QT_TO_UNIX: u64 = 2_082_844_800;
+                if qt_secs > QT_TO_UNIX + 946_684_800 {
+                    // Sanity check: > year 2000
+                    let unix_secs = (qt_secs - QT_TO_UNIX) as i64;
+                    if let Some(dt) = DateTime::from_timestamp(unix_secs, 0) {
+                        if dt.year() >= 2000 && dt.year() <= 2100 {
+                            return Some(dt);
+                        }
+                    }
+                }
+            }
+        }
+
+        pos = pos.saturating_add(box_size);
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_numbered_month_folders_with_and_without_tags() {
+        assert_eq!(parse_numbered_month_folder("03_March, 2024"), Some((3, 2024, 3)));
+        assert_eq!(parse_numbered_month_folder("24_December, 2025"), Some((24, 2025, 12)));
+        assert_eq!(
+            parse_numbered_month_folder("11_November, 2024 (DONE)"),
+            Some((11, 2024, 11))
+        );
+        assert_eq!(parse_numbered_month_folder("36_December, 2026"), Some((36, 2026, 12)));
+        assert_eq!(parse_numbered_month_folder("random folder"), None);
+    }
+
+    #[test]
+    fn archive_index_reuses_done_folders_and_continues_sequence() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("Videos/11_November, 2024 (DONE)")).unwrap();
+        fs::create_dir_all(tmp.path().join("Videos/24_December, 2025")).unwrap();
+        fs::create_dir_all(tmp.path().join("Photos/03_March, 2024")).unwrap();
+
+        let idx = ArchiveIndex::scan(tmp.path(), 2024);
+        assert_eq!(idx.inferred_start_year(), 2024);
+
+        // Reuses existing "(DONE)" folder instead of making a duplicate!
+        assert_eq!(
+            idx.folder_name_for("Videos", 2024, 11),
+            ("11_November, 2024 (DONE)".to_string(), false)
+        );
+        // Matches existing December 2025
+        assert_eq!(
+            idx.folder_name_for("Videos", 2025, 12),
+            ("24_December, 2025".to_string(), false)
+        );
+        // Creates future January 2027 seamlessly as 37_January, 2027
+        assert_eq!(
+            idx.folder_name_for("Photos", 2027, 1),
+            ("37_January, 2027".to_string(), true)
+        );
+        // Handles pre-2024 date cleanly at the top (00_ prefix, no negative numbers)
+        assert_eq!(
+            idx.folder_name_for("Photos", 2023, 11),
+            ("00_2023-11_November".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn precreate_month_folders_skips_existing_tagged_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("Videos/11_November, 2024 (DONE)")).unwrap();
+
+        let created = precreate_month_folders(
+            tmp.path(),
+            2024,
+            11,
+            2025,
+            1,
+            &["Photos", "Videos"],
+        )
+        .unwrap();
+
+        // 3 months * 2 cats = 6 total, minus 1 existing "(DONE)" = 5 created
+        assert_eq!(created, 5);
+        assert!(tmp.path().join("Videos/11_November, 2024 (DONE)").exists());
+        assert!(!tmp.path().join("Videos/11_November, 2024").exists());
+        assert!(tmp.path().join("Photos/11_November, 2024").exists());
+        assert!(tmp.path().join("Videos/13_January, 2025").exists());
+    }
+}

@@ -1,6 +1,6 @@
 use crate::device::{friendly_wpd_error, is_apple_device, DeviceBackend};
 use crate::model::{DeviceInfo, DeviceItem, DeviceState, MediaKind};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -594,14 +594,20 @@ unsafe fn get_prop_datetime(
     let vt = raw.Anonymous.Anonymous.vt;
 
     if vt == VT_DATE.0 {
-        // OLE Automation date: days since 1899-12-30 00:00:00
+        // OLE Automation date from iPhone PTP is local camera wall-clock time: days since 1899-12-30 00:00:00
         let ole_days: f64 = raw.Anonymous.Anonymous.Anonymous.date;
         if ole_days.is_finite() && ole_days > 1.0 {
             let epoch = NaiveDate::from_ymd_opt(1899, 12, 30)?.and_hms_opt(0, 0, 0)?;
             let whole_days = ole_days.trunc() as i64;
             let frac_secs = ((ole_days - ole_days.trunc()).abs() * 86_400.0).round() as i64;
             let dt = epoch + chrono::Duration::days(whole_days) + chrono::Duration::seconds(frac_secs);
-            return Some(Utc.from_utc_datetime(&dt));
+            return Some(
+                Local
+                    .from_local_datetime(&dt)
+                    .earliest()
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|| Utc.from_utc_datetime(&dt)),
+            );
         }
     } else if vt == VT_FILETIME.0 {
         let ft = raw.Anonymous.Anonymous.Anonymous.filetime;
@@ -634,7 +640,13 @@ fn parse_wpd_date_string(s: &str) -> Option<DateTime<Utc>> {
         "%Y%m%dT%H%M%S",
     ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
-            return Some(Utc.from_utc_datetime(&ndt));
+            return Some(
+                Local
+                    .from_local_datetime(&ndt)
+                    .earliest()
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|| Utc.from_utc_datetime(&ndt)),
+            );
         }
     }
     DateTime::parse_from_rfc3339(trimmed)

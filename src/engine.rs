@@ -1,12 +1,16 @@
+use crate::archive::{extract_media_date, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::device::DeviceBackend;
 use crate::manifest::{ManifestEntry, SyncManifest};
 use crate::model::{
-    sanitize_filename, ActivityRecord, DeviceInfo, DeviceItem, DeviceState, FolderLayout,
-    MediaKind, ScanResult, TransferMode, TransferProgress, TransferSummary,
+    format_bytes, sanitize_filename, ActivityRecord, DeviceInfo, DeviceItem, DeviceState,
+    FolderLayout, FolderPlanEntry, MediaKind, ScanResult, TransferMode, TransferProgress,
+    TransferSummary,
 };
-use chrono::{Datelike, Utc};
+use crate::system::{free_disk_space_bytes, play_done_chime, KeepAwakeGuard};
+use chrono::{DateTime, Datelike, Local, Utc};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, FileTimes};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,6 +19,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+
+const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024; // 256 MB safety headroom
 
 /// Hashing writer wrapper that computes SHA-256 on the fly while writing to disk.
 struct HashingWriter<W: Write> {
@@ -50,8 +56,8 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
-    let mut f =
-        File::open(path).map_err(|e| format!("Verification failed opening {}: {e}", path.display()))?;
+    let mut f = File::open(path)
+        .map_err(|e| format!("Verification failed opening {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
@@ -77,25 +83,108 @@ pub fn item_enabled(kind: MediaKind, cfg: &AppConfig) -> bool {
     }
 }
 
-pub fn compute_dest_path(base_dir: &Path, item: &DeviceItem, layout: FolderLayout) -> PathBuf {
-    let safe_name = sanitize_filename(&item.name);
-    match layout {
-        FolderLayout::YearMonth => {
-            let year = format!("{:04}", item.created_at.year());
-            let ym = format!("{:04}-{:02}", item.created_at.year(), item.created_at.month());
-            base_dir.join(year).join(ym).join(safe_name)
+/// Builds a pairing lookup so `.AAE`/`.XMP` sidecars inherit the exact media type and date
+/// of their sibling photo or video in the same folder (e.g. `IMG_4821.AAE` -> `IMG_4821.HEIC`).
+pub fn build_sidecar_pair_map(items: &[DeviceItem]) -> HashMap<(String, String), (MediaKind, DateTime<Utc>)> {
+    let mut map = HashMap::new();
+    for item in items {
+        if matches!(item.kind, MediaKind::Photo | MediaKind::Video) {
+            if let Some(stem) = file_stem_lower(&item.name) {
+                let key = (item.relative_folder.to_ascii_lowercase(), stem);
+                // Prefer Photo over Video if Live Photo has both .HEIC and .MOV with same stem
+                map.entry(key)
+                    .and_modify(|existing: &mut (MediaKind, DateTime<Utc>)| {
+                        if item.kind == MediaKind::Photo {
+                            *existing = (item.kind, item.created_at);
+                        }
+                    })
+                    .or_insert((item.kind, item.created_at));
+            }
         }
-        FolderLayout::ByType => base_dir.join(item.kind.folder_name()).join(safe_name),
+    }
+    map
+}
+
+fn file_stem_lower(name: &str) -> Option<String> {
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name).trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_ascii_lowercase())
+    }
+}
+
+pub fn effective_category_and_date(
+    item: &DeviceItem,
+    sidecar_pairs: &HashMap<(String, String), (MediaKind, DateTime<Utc>)>,
+) -> (&'static str, DateTime<Utc>) {
+    if item.kind == MediaKind::Sidecar {
+        if let Some(stem) = file_stem_lower(&item.name) {
+            if let Some(&(parent_kind, parent_dt)) =
+                sidecar_pairs.get(&(item.relative_folder.to_ascii_lowercase(), stem))
+            {
+                return (parent_kind.folder_name(), parent_dt);
+            }
+        }
+    }
+    (item.kind.folder_name(), item.created_at)
+}
+
+/// Resolves `(full_dest_file_path, relative_folder_display, folder_will_be_created)` for an item.
+pub fn resolve_item_destination(
+    base_dir: &Path,
+    item: &DeviceItem,
+    effective_category: &str,
+    effective_date: DateTime<Utc>,
+    layout: FolderLayout,
+    archive_index: &ArchiveIndex,
+) -> (PathBuf, String, bool) {
+    let safe_name = sanitize_filename(&item.name);
+    let local_dt = effective_date.with_timezone(&Local);
+    let year = local_dt.year();
+    let month = local_dt.month();
+
+    match layout {
+        FolderLayout::ArchiveTimeline => {
+            let (folder, rel, will_create) =
+                archive_index.resolve_folder(base_dir, effective_category, year, month);
+            (folder.join(safe_name), rel, will_create)
+        }
+        FolderLayout::YearMonth => {
+            let y = format!("{year:04}");
+            let ym = format!("{year:04}-{month:02}");
+            let folder = base_dir.join(&y).join(&ym);
+            let will_create = !folder.exists();
+            (folder.join(safe_name), format!("{y}\\{ym}"), will_create)
+        }
+        FolderLayout::ByType => {
+            let folder = base_dir.join(effective_category);
+            let will_create = !folder.exists();
+            (
+                folder.join(safe_name),
+                effective_category.to_string(),
+                will_create,
+            )
+        }
         FolderLayout::OriginalFolders => {
-            let mut target = base_dir.to_path_buf();
+            let mut folder = base_dir.to_path_buf();
+            let mut rel_parts = Vec::new();
             for part in item.relative_folder.split(['/', '\\']) {
                 let p = part.trim();
                 if p.is_empty() || p == "." || p == ".." {
                     continue;
                 }
-                target.push(sanitize_filename(p));
+                let clean = sanitize_filename(p);
+                folder.push(&clean);
+                rel_parts.push(clean);
             }
-            target.join(safe_name)
+            let rel = if rel_parts.is_empty() {
+                ".".to_string()
+            } else {
+                rel_parts.join("\\")
+            };
+            let will_create = !folder.exists();
+            (folder.join(safe_name), rel, will_create)
         }
     }
 }
@@ -104,7 +193,7 @@ pub fn compute_dest_path(base_dir: &Path, item: &DeviceItem, layout: FolderLayou
 /// - If `desired` does not exist -> `Ok(Some(desired))`
 /// - If `desired` exists and matches exact size + SHA-256 -> `Ok(None)` (already identical on disk!)
 /// - Otherwise picks `stem_2.ext`, `stem_3.ext`, ... without ever overwriting existing files.
-fn resolve_unique_or_identical(
+pub fn resolve_unique_or_identical(
     desired: &Path,
     expected_size: u64,
     expected_hash: &str,
@@ -163,9 +252,14 @@ pub fn build_scan_result(
     cfg: &AppConfig,
     manifest: &SyncManifest,
 ) -> ScanResult {
+    let archive_index = ArchiveIndex::scan(&cfg.destination_dir, cfg.archive_start_year);
+    let dest_free = free_disk_space_bytes(&cfg.destination_dir);
+
     let mut res = ScanResult {
         device: device.clone(),
         all_devices,
+        dest_free_bytes: dest_free,
+        inferred_start_year: archive_index.inferred_start_year(),
         ..ScanResult::default()
     };
 
@@ -181,7 +275,11 @@ pub fn build_scan_result(
         return res;
     }
 
+    let now_utc = Utc::now();
+    let sidecar_pairs = build_sidecar_pair_map(&items);
+    let mut plan_map: BTreeMap<String, FolderPlanEntry> = BTreeMap::new();
     let mut new_items = Vec::new();
+
     for item in &items {
         if !item_enabled(item.kind, cfg) {
             continue;
@@ -190,6 +288,34 @@ pub fn build_scan_result(
             res.already_synced_count += 1;
             continue;
         }
+
+        let (eff_cat, eff_date) = effective_category_and_date(item, &sidecar_pairs);
+
+        if !cfg.age_filter.matches(eff_date, now_utc) {
+            res.filtered_out_by_age_count += 1;
+            continue;
+        }
+
+        let (dest_file, rel_dir, will_create) = resolve_item_destination(
+            &cfg.destination_dir,
+            item,
+            eff_cat,
+            eff_date,
+            cfg.folder_layout,
+            &archive_index,
+        );
+
+        // In BackupOnly mode, skip files that already exist in your manual archive at the exact same path & byte size.
+        // In MoveAndFreeSpace mode, keep them in the queue so full SHA-256 comparison verifies 100% before deleting from iPhone!
+        if cfg.mode == TransferMode::BackupOnly && item.size > 0 {
+            if let Ok(meta) = fs::metadata(&dest_file) {
+                if meta.len() == item.size {
+                    res.already_in_archive_count += 1;
+                    continue;
+                }
+            }
+        }
+
         match item.kind {
             MediaKind::Photo => res.photo_count += 1,
             MediaKind::Video => res.video_count += 1,
@@ -197,11 +323,50 @@ pub fn build_scan_result(
             MediaKind::File => res.file_count += 1,
         }
         res.total_new_bytes = res.total_new_bytes.saturating_add(item.size);
+
+        let full_dir = dest_file
+            .parent()
+            .unwrap_or(&cfg.destination_dir)
+            .to_path_buf();
+        let entry = plan_map.entry(rel_dir.clone()).or_insert_with(|| FolderPlanEntry {
+            relative_dir: rel_dir,
+            full_path: full_dir,
+            will_create,
+            item_count: 0,
+            total_bytes: 0,
+            photo_count: 0,
+            video_count: 0,
+            file_count: 0,
+            sidecar_count: 0,
+        });
+        entry.item_count += 1;
+        entry.total_bytes = entry.total_bytes.saturating_add(item.size);
+        match item.kind {
+            MediaKind::Photo => entry.photo_count += 1,
+            MediaKind::Video => entry.video_count += 1,
+            MediaKind::File => entry.file_count += 1,
+            MediaKind::Sidecar => entry.sidecar_count += 1,
+        }
+
         new_items.push(item.clone());
     }
 
+    let folder_plan: Vec<FolderPlanEntry> = plan_map.into_values().collect();
+    res.new_folders_count = folder_plan.iter().filter(|f| f.will_create).count();
+    res.folder_plan = folder_plan;
     res.items = items;
     res.new_items = new_items;
+
+    if let Some(free) = dest_free {
+        if res.total_new_bytes > 0 && res.total_new_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free {
+            res.warning = Some(format!(
+                "Low disk space on destination drive: {} needed, only {} free.",
+                format_bytes(res.total_new_bytes),
+                format_bytes(free)
+            ));
+        }
+    }
+
     res
 }
 
@@ -218,6 +383,12 @@ pub fn execute_transfer(
     let total_bytes: u64 = items.iter().map(|i| i.size).sum();
     let start_time = Instant::now();
 
+    let _awake = if cfg.keep_awake {
+        Some(KeepAwakeGuard::acquire())
+    } else {
+        None
+    };
+
     let mut summary = TransferSummary {
         mode: cfg.mode,
         copied_count: 0,
@@ -226,6 +397,7 @@ pub fn execute_transfer(
         skipped_count: 0,
         failed_count: 0,
         delete_failed_count: 0,
+        folders_created: 0,
         bytes_copied: 0,
         bytes_freed: 0,
         cancelled: false,
@@ -244,7 +416,28 @@ pub fn execute_transfer(
         return summary;
     }
 
+    // Disk space safety check before transferring a single byte
+    if let Some(free) = free_disk_space_bytes(&cfg.destination_dir) {
+        if total_bytes > 0 && total_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free {
+            summary.failed_count = total_items;
+            summary.issues.push(format!(
+                "Not enough free space on destination drive ({} free, {} required + 256 MB safety buffer).",
+                format_bytes(free),
+                format_bytes(total_bytes)
+            ));
+            summary.finished_at = Utc::now();
+            return summary;
+        }
+    }
+
+    let archive_index = ArchiveIndex::scan(&cfg.destination_dir, cfg.archive_start_year);
+    let sidecar_pairs = build_sidecar_pair_map(items);
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     let mut bytes_done_overall: u64 = 0;
+
+    // Staging folder right inside destination drive so final rename is instant & atomic (same volume)
+    let staging_dir = cfg.destination_dir.join(".jmi-staging");
+    let _ = fs::create_dir_all(&staging_dir);
 
     for (idx, item) in items.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -252,24 +445,19 @@ pub fn execute_transfer(
             break;
         }
 
-        let desired_path = compute_dest_path(&cfg.destination_dir, item, cfg.folder_layout);
-        if let Some(parent) = desired_path.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                summary.failed_count += 1;
-                summary
-                    .issues
-                    .push(format!("{}: failed to create folder ({e})", item.name));
-                continue;
-            }
-        }
+        let (eff_cat, initial_date) = effective_category_and_date(item, &sidecar_pairs);
+        let (_, initial_rel_dir, _) = resolve_item_destination(
+            &cfg.destination_dir,
+            item,
+            eff_cat,
+            initial_date,
+            cfg.folder_layout,
+            &archive_index,
+        );
 
-        let part_path = {
-            let parent = desired_path.parent().unwrap_or(&cfg.destination_dir);
-            let safe = sanitize_filename(&item.name);
-            parent.join(format!(".{safe}.{idx}.jmi-part"))
-        };
+        let safe_name = sanitize_filename(&item.name);
+        let part_path = staging_dir.join(format!(".{safe_name}.{idx}.jmi-part"));
 
-        // Emit progress start for this item
         let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
         on_progress(TransferProgress {
             current_index: idx + 1,
@@ -277,6 +465,7 @@ pub fn execute_transfer(
             bytes_done: bytes_done_overall,
             total_bytes,
             current_file: item.name.clone(),
+            current_folder: initial_rel_dir.clone(),
             stage: "Copying".to_string(),
             speed_bytes_per_sec: bytes_done_overall as f64 / elapsed,
             verified_count: summary.verified_count,
@@ -314,6 +503,7 @@ pub fn execute_transfer(
                             bytes_done: now_done,
                             total_bytes,
                             current_file: item.name.clone(),
+                            current_folder: initial_rel_dir.clone(),
                             stage: "Copying".to_string(),
                             speed_bytes_per_sec: now_done as f64 / sec,
                             verified_count: summary.verified_count,
@@ -378,6 +568,37 @@ pub fn execute_transfer(
 
         bytes_done_overall = bytes_done_overall.saturating_add(written_bytes);
 
+        // Refine date from embedded EXIF (Photos) / MP4 mvhd (Videos) when present for 100% accurate month sorting!
+        let true_date = if item.kind == MediaKind::Sidecar {
+            initial_date
+        } else {
+            extract_media_date(&part_path, initial_date)
+        };
+
+        let (desired_path, rel_dir, _) = resolve_item_destination(
+            &cfg.destination_dir,
+            item,
+            eff_cat,
+            true_date,
+            cfg.folder_layout,
+            &archive_index,
+        );
+
+        if let Some(parent) = desired_path.parent() {
+            let existed = parent.exists();
+            if let Err(e) = fs::create_dir_all(parent) {
+                let _ = fs::remove_file(&part_path);
+                summary.failed_count += 1;
+                summary
+                    .issues
+                    .push(format!("{}: failed to create folder ({e})", item.name));
+                continue;
+            }
+            if !existed && created_dirs.insert(parent.to_path_buf()) {
+                summary.folders_created += 1;
+            }
+        }
+
         // Collision-safe final path resolution
         let final_path = match resolve_unique_or_identical(&desired_path, written_bytes, &expected_sha) {
             Ok(Some(target)) => {
@@ -389,7 +610,7 @@ pub fn execute_transfer(
                         .push(format!("{}: failed saving to final path ({e})", item.name));
                     continue;
                 }
-                let secs = item.created_at.timestamp().max(0) as u64;
+                let secs = true_date.timestamp().max(0) as u64;
                 if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
                     if let Ok(f) = fs::OpenOptions::new().write(true).open(&target) {
                         let _ = f.set_times(FileTimes::new().set_modified(sys_t));
@@ -400,7 +621,7 @@ pub fn execute_transfer(
                 target
             }
             Ok(None) => {
-                // Exact identical file already exists on disk! Clean up temp file.
+                // Exact identical file already exists in your archive! Clean up temp file.
                 let _ = fs::remove_file(&part_path);
                 summary.skipped_count += 1;
                 desired_path.clone()
@@ -421,6 +642,7 @@ pub fn execute_transfer(
             bytes_done: bytes_done_overall,
             total_bytes,
             current_file: item.name.clone(),
+            current_folder: rel_dir.clone(),
             stage: "Verifying".to_string(),
             speed_bytes_per_sec: bytes_done_overall as f64 / sec,
             verified_count: summary.verified_count,
@@ -464,6 +686,7 @@ pub fn execute_transfer(
                 bytes_done: bytes_done_overall,
                 total_bytes,
                 current_file: item.name.clone(),
+                current_folder: rel_dir,
                 stage: "Freeing space".to_string(),
                 speed_bytes_per_sec: bytes_done_overall as f64 / sec,
                 verified_count: summary.verified_count,
@@ -499,6 +722,9 @@ pub fn execute_transfer(
         });
     }
 
+    // Remove staging folder if empty
+    let _ = fs::remove_dir(&staging_dir);
+
     summary.finished_at = Utc::now();
 
     if summary.copied_count > 0 || summary.deleted_count > 0 {
@@ -516,6 +742,9 @@ pub fn execute_transfer(
             destination: cfg.destination_dir.to_string_lossy().to_string(),
             warnings: summary.issues.len(),
         });
+        if cfg.sound_on_complete && !summary.cancelled {
+            play_done_chime();
+        }
     }
 
     summary
@@ -627,7 +856,8 @@ impl WorkerHandle {
                         *last_ids = devices.iter().map(|d| d.id.clone()).collect();
                         if devices.is_empty() {
                             *last_locked = false;
-                            emit(WorkerEvent::ScanComplete(ScanResult::default()));
+                            let empty = build_scan_result(Vec::new(), None, Vec::new(), cfg, manifest);
+                            emit(WorkerEvent::ScanComplete(empty));
                             return;
                         }
                         let chosen = preferred
@@ -705,7 +935,6 @@ impl WorkerHandle {
                         );
                         emit_stats(&manifest);
                         emit(WorkerEvent::TransferFinished(summary));
-                        // Rescan right after transfer so counts and free space update automatically
                         run_scan(
                             &mut backend,
                             &Some(device.id),
@@ -735,7 +964,6 @@ impl WorkerHandle {
                     Ok(WorkerCommand::Shutdown) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Lightweight background hotplug detection (only rescans if USB list changed OR phone was locked)
                         if let Ok(devices) = backend.list_devices() {
                             let new_ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
                             if new_ids != last_device_ids || (last_device_locked && !devices.is_empty()) {
