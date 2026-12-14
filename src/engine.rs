@@ -284,7 +284,12 @@ pub fn build_scan_result(
         if !item_enabled(item.kind, cfg) {
             continue;
         }
-        if manifest.is_synced_for_mode(&dev.id, item, cfg.mode) {
+        // In BackupOnly mode, skip items already recorded in manifest.
+        // In MoveAndFreeSpace mode, if an item is STILL physically present on the iPhone right now,
+        // NEVER skip it — keep it in the queue so JustMoveIt verifies the PC copy and deletes it!
+        if cfg.mode == TransferMode::BackupOnly
+            && manifest.is_synced_for_mode(&dev.id, item, cfg.mode)
+        {
             res.already_synced_count += 1;
             continue;
         }
@@ -350,6 +355,25 @@ pub fn build_scan_result(
 
         new_items.push(item.clone());
     }
+
+    // Sort so original media files are processed & deleted BEFORE edited renditions (IMG_E*) and .AAE sidecars.
+    // iOS PTP deletes edited triples cleanly when the original asset is deleted first.
+    new_items.sort_by_key(|i| {
+        let upper = i.name.to_ascii_uppercase();
+        let rank = if upper.ends_with(".AAE") || upper.ends_with(".XMP") {
+            2u8
+        } else if upper.contains("_E")
+            || (upper.len() > 5
+                && upper.as_bytes()[4] == b'E'
+                && upper.as_bytes()[..4].iter().all(|b| b.is_ascii_alphabetic())
+                && upper.as_bytes()[5].is_ascii_digit())
+        {
+            1u8
+        } else {
+            0u8
+        };
+        (rank, i.created_at.timestamp(), i.name.clone())
+    });
 
     let folder_plan: Vec<FolderPlanEntry> = plan_map.into_values().collect();
     res.new_folders_count = folder_plan.iter().filter(|f| f.will_create).count();
@@ -459,11 +483,11 @@ pub fn execute_transfer(
         let part_path = staging_dir.join(format!(".{safe_name}.{idx}.jmi-part"));
 
         // Fast path for MoveAndFreeSpace: if an earlier run already copied & SHA-256 verified this exact file
-        // to disk (deleted_from_device == false), verify the existing PC copy on SSD without re-downloading over USB!
+        // to disk, verify the existing PC copy on SSD without re-downloading over USB, then remove from iPhone!
         if cfg.mode == TransferMode::MoveAndFreeSpace {
             if let Some(prev) = manifest.find_existing(item).cloned() {
                 let prev_path = PathBuf::from(&prev.dest_path);
-                if !prev.deleted_from_device && !prev.sha256.is_empty() && prev_path.exists() {
+                if !prev.sha256.is_empty() && prev_path.exists() {
                     if let Ok((disk_size, disk_sha)) = sha256_file(&prev_path) {
                         if disk_size == prev.size && disk_sha == prev.sha256 {
                             bytes_done_overall = bytes_done_overall.saturating_add(disk_size);
