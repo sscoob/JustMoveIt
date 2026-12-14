@@ -1,0 +1,7 @@
+/target
+/dist
+/.smoke-artifacts
+*.log
+*.jmi-part
+Thumbs.db
+.DS_Store

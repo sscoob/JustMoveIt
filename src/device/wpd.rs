@@ -1,0 +1,668 @@
+use crate::device::{friendly_wpd_error, is_apple_device, DeviceBackend};
+use crate::model::{DeviceInfo, DeviceItem, DeviceState, MediaKind};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::core::{PCWSTR, PROPVARIANT, PWSTR};
+use windows::Win32::Devices::PortableDevices::{
+    IPortableDevice, IPortableDeviceContent, IPortableDeviceKeyCollection, IPortableDeviceManager,
+    IPortableDevicePropVariantCollection, IPortableDeviceProperties, IPortableDeviceValues,
+    PortableDeviceFTM, PortableDeviceKeyCollection, PortableDeviceManager,
+    PortableDevicePropVariantCollection, PortableDeviceValues, PORTABLE_DEVICE_DELETE_NO_RECURSION,
+    WPD_CLIENT_DESIRED_ACCESS, WPD_CLIENT_MAJOR_VERSION, WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME,
+    WPD_CLIENT_REVISION, WPD_CLIENT_SECURITY_QUALITY_OF_SERVICE, WPD_CONTENT_TYPE_FOLDER,
+    WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_OBJECT_CAN_DELETE,
+    WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_AUTHORED, WPD_OBJECT_DATE_CREATED,
+    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME,
+    WPD_OBJECT_PERSISTENT_UNIQUE_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT, WPD_STORAGE_CAPACITY,
+    WPD_STORAGE_FREE_SPACE_IN_BYTES,
+};
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Variant::{VT_DATE, VT_FILETIME, VT_LPWSTR};
+
+/// Native Windows Portable Devices (WPD / MTP / PTP) backend.
+/// Talks directly to connected iPhones on Windows 11 with zero iTunes or extra drivers.
+pub struct WpdBackend {
+    com_initialized: bool,
+    manager: Option<IPortableDeviceManager>,
+    open_device_id: Option<String>,
+    open_device: Option<IPortableDevice>,
+}
+
+impl WpdBackend {
+    pub fn new() -> Result<Self, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // S_OK or S_FALSE both mean COM is initialized for this thread; RPC_E_CHANGED_MODE means already initialized in STA.
+            let com_initialized = hr.is_ok();
+            let manager: IPortableDeviceManager =
+                CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("Failed to initialize Windows Portable Devices: {e}"))?;
+            Ok(Self {
+                com_initialized,
+                manager: Some(manager),
+                open_device_id: None,
+                open_device: None,
+            })
+        }
+    }
+
+    fn ensure_open(&mut self, device_id: &str) -> Result<IPortableDevice, String> {
+        if self.open_device_id.as_deref() == Some(device_id) {
+            if let Some(dev) = &self.open_device {
+                return Ok(dev.clone());
+            }
+        }
+        self.close_device();
+
+        unsafe {
+            let device: IPortableDevice =
+                CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| friendly_wpd_error(&format!("Failed to create WPD device: {e}")))?;
+
+            let client_info = build_client_info(true)?;
+            let wide_id = to_wide_null(device_id);
+            let open_res = device.Open(PCWSTR(wide_id.as_ptr()), &client_info);
+            if open_res.is_err() {
+                // Retry read-only if write access was denied
+                let ro_info = build_client_info(false)?;
+                device
+                    .Open(PCWSTR(wide_id.as_ptr()), &ro_info)
+                    .map_err(|e| friendly_wpd_error(&format!("Could not open device: {e}")))?;
+            }
+
+            self.open_device_id = Some(device_id.to_string());
+            self.open_device = Some(device.clone());
+            Ok(device)
+        }
+    }
+
+    pub fn close_device(&mut self) {
+        if let Some(dev) = self.open_device.take() {
+            unsafe {
+                let _ = dev.Close();
+            }
+        }
+        self.open_device_id = None;
+    }
+
+    fn query_device_metadata(&self, device_id: &str) -> DeviceInfo {
+        let Some(mgr) = &self.manager else {
+            return DeviceInfo {
+                id: device_id.to_string(),
+                name: "Portable Device".to_string(),
+                manufacturer: String::new(),
+                is_apple: false,
+                state: DeviceState::Ready,
+                storage_total_bytes: 0,
+                storage_free_bytes: 0,
+            };
+        };
+
+        let wide_id = to_wide_null(device_id);
+        let pcw = PCWSTR(wide_id.as_ptr());
+
+        let friendly = unsafe {
+            read_wpd_string(|buf, len| mgr.GetDeviceFriendlyName(pcw, buf, len))
+        };
+        let description = unsafe {
+            read_wpd_string(|buf, len| mgr.GetDeviceDescription(pcw, buf, len))
+        };
+        let manufacturer = unsafe {
+            read_wpd_string(|buf, len| mgr.GetDeviceManufacturer(pcw, buf, len))
+        };
+
+        let name = if !friendly.is_empty() {
+            friendly
+        } else if !description.is_empty() {
+            description
+        } else {
+            "Apple iPhone".to_string()
+        };
+
+        let is_apple = is_apple_device(&name, &manufacturer);
+        DeviceInfo {
+            id: device_id.to_string(),
+            name,
+            manufacturer,
+            is_apple,
+            state: DeviceState::Ready,
+            storage_total_bytes: 0,
+            storage_free_bytes: 0,
+        }
+    }
+}
+
+impl Drop for WpdBackend {
+    fn drop(&mut self) {
+        self.close_device();
+        self.manager = None;
+        if self.com_initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+impl DeviceBackend for WpdBackend {
+    fn list_devices(&mut self) -> Result<Vec<DeviceInfo>, String> {
+        let Some(mgr) = &self.manager else {
+            return Ok(Vec::new());
+        };
+
+        unsafe {
+            let _ = mgr.RefreshDeviceList();
+
+            let mut count: u32 = 0;
+            mgr.GetDevices(std::ptr::null_mut(), &mut count)
+                .map_err(|e| format!("Failed to count WPD devices: {e}"))?;
+
+            if count == 0 {
+                self.close_device();
+                return Ok(Vec::new());
+            }
+
+            let mut raw_ids: Vec<PWSTR> = vec![PWSTR::null(); count as usize];
+            mgr.GetDevices(raw_ids.as_mut_ptr(), &mut count)
+                .map_err(|e| format!("Failed to list WPD devices: {e}"))?;
+
+            let mut ids = Vec::with_capacity(count as usize);
+            for pw in raw_ids.into_iter().take(count as usize) {
+                if !pw.is_null() {
+                    if let Ok(s) = pw.to_string() {
+                        ids.push(s);
+                    }
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                }
+            }
+
+            let mut devices: Vec<DeviceInfo> =
+                ids.iter().map(|id| self.query_device_metadata(id)).collect();
+
+            // Put Apple devices (iPhone / iPad) first
+            devices.sort_by_key(|d| (!d.is_apple, d.name.clone()));
+
+            // If previously open device was unplugged, close our stale handle
+            if let Some(open_id) = &self.open_device_id {
+                if !devices.iter().any(|d| &d.id == open_id) {
+                    self.close_device();
+                }
+            }
+
+            Ok(devices)
+        }
+    }
+
+    fn scan_device(&mut self, device_id: &str) -> Result<(DeviceInfo, Vec<DeviceItem>), String> {
+        let mut info = self.query_device_metadata(device_id);
+        let device = self.ensure_open(device_id)?;
+
+        unsafe {
+            let content = device
+                .Content()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to access device content: {e}")))?;
+            let props = content
+                .Properties()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to access properties: {e}")))?;
+
+            let item_keys = build_item_property_keys()?;
+            let storage_keys = build_storage_property_keys()?;
+
+            let mut items = Vec::new();
+            let mut found_any_storage = false;
+            let mut total_capacity: u64 = 0;
+            let mut total_free: u64 = 0;
+
+            let root_children = enum_child_ids(&content, "DEVICE")?;
+            for child_id in root_children {
+                // Check storage info on top-level functional objects (e.g. "Internal Storage")
+                if let Ok(sv) = read_values(&props, &child_id, &storage_keys) {
+                    if let Ok(cap) = sv.GetUnsignedLargeIntegerValue(&WPD_STORAGE_CAPACITY) {
+                        total_capacity = total_capacity.saturating_add(cap);
+                    }
+                    if let Ok(free) = sv.GetUnsignedLargeIntegerValue(&WPD_STORAGE_FREE_SPACE_IN_BYTES) {
+                        total_free = total_free.saturating_add(free);
+                    }
+                }
+                found_any_storage = true;
+                walk_wpd_object(
+                    &content,
+                    &props,
+                    &item_keys,
+                    &child_id,
+                    "",
+                    &mut items,
+                    0,
+                )?;
+            }
+
+            info.storage_total_bytes = total_capacity;
+            info.storage_free_bytes = total_free;
+
+            // On a locked/untrusted iPhone, WPD opens cleanly but exposes 0 storages or 0 items under Internal Storage
+            if info.is_apple && (!found_any_storage || items.is_empty()) {
+                info.state = DeviceState::LockedOrUntrusted;
+            } else {
+                info.state = DeviceState::Ready;
+            }
+
+            Ok((info, items))
+        }
+    }
+
+    fn read_item_to_writer(
+        &mut self,
+        device_id: &str,
+        object_id: &str,
+        writer: &mut dyn Write,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(u64),
+    ) -> Result<u64, String> {
+        let device = self.ensure_open(device_id)?;
+        unsafe {
+            let content = device
+                .Content()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to access device content: {e}")))?;
+            let resources = content
+                .Transfer()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to start transfer interface: {e}")))?;
+
+            let wide_obj = to_wide_null(object_id);
+            let mut optimal_size: u32 = 256 * 1024;
+            let mut stream_opt: Option<IStream> = None;
+
+            resources
+                .GetStream(
+                    PCWSTR(wide_obj.as_ptr()),
+                    &WPD_RESOURCE_DEFAULT,
+                    STGM_READ.0,
+                    &mut optimal_size,
+                    &mut stream_opt,
+                )
+                .map_err(|e| friendly_wpd_error(&format!("Failed to open iPhone file stream: {e}")))?;
+
+            let stream = stream_opt.ok_or_else(|| "Device returned empty file stream".to_string())?;
+            let buf_size = (optimal_size as usize).clamp(64 * 1024, 2 * 1024 * 1024);
+            let mut buf = vec![0u8; buf_size];
+            let mut total_written: u64 = 0;
+
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled by user".to_string());
+                }
+                let mut cb_read: u32 = 0;
+                let hr = stream.Read(
+                    buf.as_mut_ptr() as *mut _,
+                    buf.len() as u32,
+                    Some(&mut cb_read),
+                );
+                if hr.is_err() {
+                    return Err(friendly_wpd_error(&format!(
+                        "Error reading from iPhone: {:?}",
+                        hr
+                    )));
+                }
+                if cb_read == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..cb_read as usize])
+                    .map_err(|e| format!("Failed writing to backup folder: {e}"))?;
+                total_written += cb_read as u64;
+                on_chunk(cb_read as u64);
+            }
+
+            Ok(total_written)
+        }
+    }
+
+    fn delete_item(&mut self, device_id: &str, object_id: &str) -> Result<(), String> {
+        let device = self.ensure_open(device_id)?;
+        unsafe {
+            let content = device
+                .Content()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to access device content: {e}")))?;
+
+            let to_delete: IPortableDevicePropVariantCollection = CoCreateInstance(
+                &PortableDevicePropVariantCollection,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
+            .map_err(|e| format!("Failed to create delete collection: {e}"))?;
+
+            // Build VT_LPWSTR PROPVARIANT via PortableDeviceValues to guarantee valid CoTaskMem allocation
+            let helper: IPortableDeviceValues =
+                CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("Failed to create helper values: {e}"))?;
+            let wide_obj = to_wide_null(object_id);
+            helper
+                .SetStringValue(&WPD_OBJECT_NAME, PCWSTR(wide_obj.as_ptr()))
+                .map_err(|e| format!("Failed to set delete target: {e}"))?;
+            let pv = helper
+                .GetValue(&WPD_OBJECT_NAME)
+                .map_err(|e| format!("Failed to get delete PROPVARIANT: {e}"))?;
+
+            to_delete
+                .Add(&pv)
+                .map_err(|e| format!("Failed to queue delete target: {e}"))?;
+
+            let mut results: Option<IPortableDevicePropVariantCollection> = None;
+            let hr = content.Delete(
+                PORTABLE_DEVICE_DELETE_NO_RECURSION.0 as u32,
+                &to_delete,
+                &mut results,
+            );
+            if let Err(e) = hr {
+                return Err(friendly_wpd_error(&format!(
+                    "Could not remove item from iPhone: {e}"
+                )));
+            }
+
+            // Inspect per-item HRESULT in results if provided
+            if let Some(res_coll) = results {
+                let cnt = 0u32;
+                if res_coll.GetCount(&cnt).is_ok() && cnt > 0 {
+                    let mut item_pv = PROPVARIANT::default();
+                    if res_coll
+                        .GetAt(0, &mut item_pv as *mut PROPVARIANT as *const PROPVARIANT)
+                        .is_ok()
+                    {
+                        let raw_vt = item_pv.as_raw().Anonymous.Anonymous.vt;
+                        if raw_vt == windows::Win32::System::Variant::VT_ERROR.0 {
+                            let scode = item_pv.as_raw().Anonymous.Anonymous.Anonymous.scode;
+                            if scode < 0 {
+                                return Err(friendly_wpd_error(&format!(
+                                    "iPhone refused delete (0x{:08X})",
+                                    scode as u32
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        }
+    }
+}
+
+unsafe fn build_client_info(writable: bool) -> Result<IPortableDeviceValues, String> {
+    let info: IPortableDeviceValues =
+        CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Failed to create WPD client info: {e}"))?;
+
+    let app_name = to_wide_null("JustMoveIt");
+    let _ = info.SetStringValue(&WPD_CLIENT_NAME, PCWSTR(app_name.as_ptr()));
+    let _ = info.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1);
+    let _ = info.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 0);
+    let _ = info.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0);
+    let _ = info.SetUnsignedIntegerValue(
+        &WPD_CLIENT_SECURITY_QUALITY_OF_SERVICE,
+        SECURITY_IMPERSONATION.0,
+    );
+    let access = if writable {
+        GENERIC_READ.0 | GENERIC_WRITE.0
+    } else {
+        GENERIC_READ.0
+    };
+    let _ = info.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, access);
+    Ok(info)
+}
+
+unsafe fn build_item_property_keys() -> Result<IPortableDeviceKeyCollection, String> {
+    let keys: IPortableDeviceKeyCollection =
+        CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Failed to create WPD key collection: {e}"))?;
+    let _ = keys.Add(&WPD_OBJECT_NAME);
+    let _ = keys.Add(&WPD_OBJECT_ORIGINAL_FILE_NAME);
+    let _ = keys.Add(&WPD_OBJECT_SIZE);
+    let _ = keys.Add(&WPD_OBJECT_DATE_CREATED);
+    let _ = keys.Add(&WPD_OBJECT_DATE_MODIFIED);
+    let _ = keys.Add(&WPD_OBJECT_DATE_AUTHORED);
+    let _ = keys.Add(&WPD_OBJECT_CONTENT_TYPE);
+    let _ = keys.Add(&WPD_OBJECT_PERSISTENT_UNIQUE_ID);
+    let _ = keys.Add(&WPD_OBJECT_CAN_DELETE);
+    Ok(keys)
+}
+
+unsafe fn build_storage_property_keys() -> Result<IPortableDeviceKeyCollection, String> {
+    let keys: IPortableDeviceKeyCollection =
+        CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("Failed to create WPD storage key collection: {e}"))?;
+    let _ = keys.Add(&WPD_STORAGE_CAPACITY);
+    let _ = keys.Add(&WPD_STORAGE_FREE_SPACE_IN_BYTES);
+    Ok(keys)
+}
+
+unsafe fn read_values(
+    props: &IPortableDeviceProperties,
+    object_id: &str,
+    keys: &IPortableDeviceKeyCollection,
+) -> Result<IPortableDeviceValues, String> {
+    let wide = to_wide_null(object_id);
+    props
+        .GetValues(PCWSTR(wide.as_ptr()), keys)
+        .map_err(|e| format!("GetValues failed for {object_id}: {e}"))
+}
+
+unsafe fn enum_child_ids(
+    content: &IPortableDeviceContent,
+    parent_id: &str,
+) -> Result<Vec<String>, String> {
+    let wide_parent = to_wide_null(parent_id);
+    let enumerator = content
+        .EnumObjects(0, PCWSTR(wide_parent.as_ptr()), None)
+        .map_err(|e| friendly_wpd_error(&format!("Failed to list iPhone folder: {e}")))?;
+
+    let mut out = Vec::new();
+    let mut batch: [PWSTR; 64] = [PWSTR::null(); 64];
+    loop {
+        let mut fetched: u32 = 0;
+        let hr = enumerator.Next(&mut batch, &mut fetched);
+        for pw in batch.iter_mut().take(fetched as usize) {
+            if !pw.is_null() {
+                if let Ok(s) = pw.to_string() {
+                    out.push(s);
+                }
+                CoTaskMemFree(Some(pw.0 as *const _));
+                *pw = PWSTR::null();
+            }
+        }
+        if fetched == 0 || hr.is_err() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+unsafe fn walk_wpd_object(
+    content: &IPortableDeviceContent,
+    props: &IPortableDeviceProperties,
+    keys: &IPortableDeviceKeyCollection,
+    object_id: &str,
+    parent_rel: &str,
+    items: &mut Vec<DeviceItem>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 {
+        return Ok(());
+    }
+
+    let values = match read_values(props, object_id, keys) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+
+    let content_type = values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE).ok();
+    let is_container = matches!(
+        content_type,
+        Some(g) if g == WPD_CONTENT_TYPE_FOLDER || g == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT
+    );
+
+    let orig_name = get_prop_string(&values, &WPD_OBJECT_ORIGINAL_FILE_NAME);
+    let obj_name = get_prop_string(&values, &WPD_OBJECT_NAME);
+    let display_name = if !orig_name.is_empty() {
+        orig_name
+    } else {
+        obj_name
+    };
+
+    if is_container {
+        let next_rel = if parent_rel.is_empty() {
+            display_name
+        } else if display_name.is_empty() {
+            parent_rel.to_string()
+        } else {
+            format!("{parent_rel}/{display_name}")
+        };
+
+        if let Ok(children) = enum_child_ids(content, object_id) {
+            for cid in children {
+                walk_wpd_object(content, props, keys, &cid, &next_rel, items, depth + 1)?;
+            }
+        }
+        return Ok(());
+    }
+
+    if display_name.is_empty() {
+        return Ok(());
+    }
+
+    let size = values
+        .GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE)
+        .or_else(|_| values.GetUnsignedIntegerValue(&WPD_OBJECT_SIZE).map(|v| v as u64))
+        .unwrap_or_else(|_| {
+            get_prop_string(&values, &WPD_OBJECT_SIZE)
+                .parse::<u64>()
+                .unwrap_or(0)
+        });
+
+    let persistent_id = get_prop_string(&values, &WPD_OBJECT_PERSISTENT_UNIQUE_ID);
+    let can_delete = values
+        .GetBoolValue(&WPD_OBJECT_CAN_DELETE)
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+
+    let created_at = get_prop_datetime(&values, &WPD_OBJECT_DATE_CREATED)
+        .or_else(|| get_prop_datetime(&values, &WPD_OBJECT_DATE_AUTHORED))
+        .or_else(|| get_prop_datetime(&values, &WPD_OBJECT_DATE_MODIFIED))
+        .unwrap_or_else(Utc::now);
+
+    items.push(DeviceItem {
+        object_id: object_id.to_string(),
+        persistent_id,
+        kind: MediaKind::classify(&display_name),
+        name: display_name,
+        relative_folder: parent_rel.to_string(),
+        size,
+        created_at,
+        can_delete,
+    });
+
+    Ok(())
+}
+
+unsafe fn get_prop_string(
+    values: &IPortableDeviceValues,
+    key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+) -> String {
+    match values.GetStringValue(key) {
+        Ok(pw) if !pw.is_null() => {
+            let s = pw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pw.0 as *const _));
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+unsafe fn get_prop_datetime(
+    values: &IPortableDeviceValues,
+    key: &windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY,
+) -> Option<DateTime<Utc>> {
+    let pv: PROPVARIANT = values.GetValue(key).ok()?;
+    let raw = pv.as_raw();
+    let vt = raw.Anonymous.Anonymous.vt;
+
+    if vt == VT_DATE.0 {
+        // OLE Automation date: days since 1899-12-30 00:00:00
+        let ole_days: f64 = raw.Anonymous.Anonymous.Anonymous.date;
+        if ole_days.is_finite() && ole_days > 1.0 {
+            let epoch = NaiveDate::from_ymd_opt(1899, 12, 30)?.and_hms_opt(0, 0, 0)?;
+            let whole_days = ole_days.trunc() as i64;
+            let frac_secs = ((ole_days - ole_days.trunc()).abs() * 86_400.0).round() as i64;
+            let dt = epoch + chrono::Duration::days(whole_days) + chrono::Duration::seconds(frac_secs);
+            return Some(Utc.from_utc_datetime(&dt));
+        }
+    } else if vt == VT_FILETIME.0 {
+        let ft = raw.Anonymous.Anonymous.Anonymous.filetime;
+        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        // Windows FILETIME: 100-ns intervals since 1601-01-01
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        let secs = ticks / 10_000_000;
+        if secs > EPOCH_DIFF_SECS {
+            let unix_secs = (secs - EPOCH_DIFF_SECS) as i64;
+            return DateTime::from_timestamp(unix_secs, 0);
+        }
+    } else if vt == VT_LPWSTR.0 {
+        let pw = PWSTR(raw.Anonymous.Anonymous.Anonymous.pwszVal);
+        if !pw.is_null() {
+            if let Ok(s) = pw.to_string() {
+                return parse_wpd_date_string(&s);
+            }
+        }
+    }
+    None
+}
+
+fn parse_wpd_date_string(s: &str) -> Option<DateTime<Utc>> {
+    let trimmed = s.trim();
+    for fmt in [
+        "%Y/%m/%d:%H:%M:%S%.f",
+        "%Y/%m/%d:%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y%m%dT%H%M%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(Utc.from_utc_datetime(&ndt));
+        }
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|d| d.with_timezone(&Utc))
+}
+
+unsafe fn read_wpd_string<F>(mut f: F) -> String
+where
+    F: FnMut(PWSTR, *mut u32) -> windows::core::Result<()>,
+{
+    let mut len: u32 = 0;
+    if f(PWSTR::null(), &mut len).is_err() || len == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize];
+    if f(PWSTR(buf.as_mut_ptr()), &mut len).is_err() {
+        return String::new();
+    }
+    let actual_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    OsString::from_wide(&buf[..actual_len])
+        .to_string_lossy()
+        .to_string()
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
