@@ -4,7 +4,7 @@ use justmoveit::device::mock::FolderMockBackend;
 use justmoveit::device::DeviceBackend;
 use justmoveit::engine::{build_scan_result, execute_transfer, sha256_file};
 use justmoveit::manifest::SyncManifest;
-use justmoveit::model::{AgeFilter, DeviceState, FolderLayout, TransferMode};
+use justmoveit::model::{AgeFilter, CustomDateMode, CustomFilter, DeviceState, FolderLayout, TransferMode};
 use justmoveit::organizer::{execute_local_organize, scan_local_folder};
 use justmoveit::wifi_drop::{WifiDropServer, WifiEvent};
 use std::fs::{self, FileTimes, OpenOptions};
@@ -90,7 +90,8 @@ fn archive_timeline_sorts_by_numbered_months_reuses_done_and_pairs_sidecars() {
     let mut backend = FolderMockBackend::new(phone);
     let mut manifest = SyncManifest::load(&data);
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
 
     let scan = build_scan_result(devices, Some(dev.clone()), items, &cfg, &manifest);
     assert_eq!(scan.new_items.len(), 5);
@@ -171,7 +172,8 @@ fn preexisting_manual_archive_skipped_in_backup_and_verified_in_move() {
     let mut backend = FolderMockBackend::new(phone.clone());
     let mut manifest = SyncManifest::load(&data);
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
 
     // BackupOnly detects pre-existing archive file and skips re-copying
     let backup_cfg = AppConfig {
@@ -239,7 +241,8 @@ fn age_filter_keeps_recent_photos_on_iphone() {
     let mut backend = FolderMockBackend::new(phone);
     let manifest = SyncManifest::load(&data);
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
 
     let scan = build_scan_result(devices, Some(dev), items, &cfg, &manifest);
     assert_eq!(scan.new_items.len(), 1);
@@ -315,7 +318,8 @@ fn end_to_end_backup_and_incremental_dedup() {
 
     let devices = backend.list_devices().unwrap();
     assert_eq!(devices.len(), 1);
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
     let scan = build_scan_result(devices.clone(), Some(dev.clone()), items, &cfg, &manifest);
     assert_eq!(scan.new_items.len(), 4);
 
@@ -357,13 +361,13 @@ fn end_to_end_backup_and_incremental_dedup() {
 
     // Second scan skips all 4 synced items automatically
     let reloaded = SyncManifest::load(&data);
-    let (dev2, items2) = backend.scan_device(&dev.id).unwrap();
+    let (dev2, items2) = backend.scan_device(&dev.id, &scan_cancel, &mut |_| {}).unwrap();
     let scan2 = build_scan_result(devices.clone(), Some(dev2), items2, &cfg, &reloaded);
     assert_eq!(scan2.new_items.len(), 0);
     assert_eq!(scan2.already_synced_count, 4);
 
     write_bytes(&phone.join("DCIM/100APPLE/IMG_0003.JPG"), b"brand-new-jpg");
-    let (dev3, items3) = backend.scan_device(&dev.id).unwrap();
+    let (dev3, items3) = backend.scan_device(&dev.id, &scan_cancel, &mut |_| {}).unwrap();
     let scan3 = build_scan_result(devices, Some(dev3), items3, &cfg, &reloaded);
     assert_eq!(scan3.new_items.len(), 1);
     assert_eq!(scan3.new_items[0].name, "IMG_0003.JPG");
@@ -394,7 +398,8 @@ fn end_to_end_move_verifies_then_frees_space_and_handles_refused_delete() {
     let mut manifest = SyncManifest::load(&data);
 
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
     let scan = build_scan_result(devices, Some(dev.clone()), items, &cfg, &manifest);
     assert_eq!(scan.new_items.len(), 2);
 
@@ -430,7 +435,7 @@ fn end_to_end_move_verifies_then_frees_space_and_handles_refused_delete() {
     // Run 2 (now unlocked!): MoveAndFreeSpace must pick up IMG_LOCKED.HEIC, verify on SSD without re-copying, and delete it!
     let mut unlocked_backend = FolderMockBackend::new(phone.clone());
     let devices2 = unlocked_backend.list_devices().unwrap();
-    let (dev2, items2) = unlocked_backend.scan_device(&devices2[0].id).unwrap();
+    let (dev2, items2) = unlocked_backend.scan_device(&devices2[0].id, &scan_cancel, &mut |_| {}).unwrap();
     let scan2 = build_scan_result(devices2, Some(dev2.clone()), items2, &cfg, &manifest);
     assert_eq!(scan2.new_items.len(), 1);
     assert_eq!(scan2.new_items[0].name, "IMG_LOCKED.HEIC");
@@ -475,7 +480,8 @@ fn collision_never_overwrites_different_content_and_dedups_identical() {
     let mut backend = FolderMockBackend::new(phone);
     let mut manifest = SyncManifest::load(&data);
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
 
     let cancel = AtomicBool::new(false);
     let summary = execute_transfer(&mut backend, &dev, &items, &cfg, &mut manifest, &cancel, |_| {});
@@ -516,7 +522,8 @@ fn cancel_cleans_partial_files_and_deletes_nothing_from_iphone() {
     let mut backend = FolderMockBackend::new(phone.clone());
     let mut manifest = SyncManifest::load(&data);
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
 
     let cancel = AtomicBool::new(true);
     let summary = execute_transfer(&mut backend, &dev, &items, &cfg, &mut manifest, &cancel, |_| {});
@@ -534,7 +541,8 @@ fn locked_iphone_surfaces_clear_guidance() {
 
     let mut backend = FolderMockBackend::new(phone).with_locked(true);
     let devices = backend.list_devices().unwrap();
-    let (dev, items) = backend.scan_device(&devices[0].id).unwrap();
+    let scan_cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &scan_cancel, &mut |_| {}).unwrap();
     assert_eq!(dev.state, DeviceState::LockedOrUntrusted);
     assert!(items.is_empty());
 
@@ -647,4 +655,129 @@ fn real_windows_wpd_backend_initializes_and_lists_devices_cleanly() {
     for dev in devices {
         assert!(!dev.id.is_empty());
     }
+}
+
+#[test]
+fn custom_filter_before_date_range_and_min_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let archive = tmp.path().join("Personal");
+    let data = tmp.path().join("appdata");
+
+    write_bytes_with_local_date(&phone.join("DCIM/OLD_SMALL.JPG"), &[1u8; 2000], 2025, 3, 10);
+    write_bytes_with_local_date(
+        &phone.join("DCIM/MID_BIG.MOV"),
+        &vec![2u8; 2 * 1024 * 1024],
+        2026,
+        6,
+        20,
+    );
+    write_bytes_with_local_date(&phone.join("DCIM/NEW.JPG"), &[3u8; 3000], 2026, 11, 5);
+
+    let mut backend = FolderMockBackend::new(phone);
+    let manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &cancel, &mut |_| {}).unwrap();
+
+    // 1. BeforeDate: strictly before 2026-09-15 -> matches OLD_SMALL + MID_BIG
+    let cfg_before = AppConfig {
+        destination_dir: archive.clone(),
+        age_filter: AgeFilter::Custom,
+        custom_filter: CustomFilter {
+            date_mode: CustomDateMode::BeforeDate,
+            before_date: "2026-09-15".to_string(),
+            min_size_mb: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s1 = build_scan_result(devices.clone(), Some(dev.clone()), items.clone(), &cfg_before, &manifest);
+    assert_eq!(s1.new_items.len(), 2);
+
+    // 2. DateRange + min_size_mb >= 1 MB -> matches only MID_BIG.MOV
+    let cfg_range = AppConfig {
+        destination_dir: archive,
+        age_filter: AgeFilter::Custom,
+        custom_filter: CustomFilter {
+            date_mode: CustomDateMode::DateRange,
+            from_date: "2026-01-01".to_string(),
+            to_date: "2026-09-15".to_string(),
+            min_size_mb: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let s2 = build_scan_result(devices, Some(dev), items, &cfg_range, &manifest);
+    assert_eq!(s2.new_items.len(), 1);
+    assert_eq!(s2.new_items[0].name, "MID_BIG.MOV");
+    assert!(cfg_range.custom_filter.validation_error().is_none());
+
+    // 3. Invalid date surfaces clear validation error
+    let bad = CustomFilter {
+        date_mode: CustomDateMode::BeforeDate,
+        before_date: "not-a-date".to_string(),
+        ..Default::default()
+    };
+    assert!(bad.validation_error().is_some());
+}
+
+#[test]
+fn scan_device_reports_progress_and_respects_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    write_bytes(&phone.join("DCIM/100APPLE/A.JPG"), b"aaaa");
+    write_bytes(&phone.join("DCIM/101APPLE/B.JPG"), b"bbbb");
+
+    let mut backend = FolderMockBackend::new(phone);
+    let devices = backend.list_devices().unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut progress_events = 0usize;
+    let (_, items) = backend
+        .scan_device(&devices[0].id, &cancel, &mut |_| {
+            progress_events += 1;
+        })
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(progress_events >= 2);
+
+    let cancelled = AtomicBool::new(true);
+    let err = backend.scan_device(&devices[0].id, &cancelled, &mut |_| {});
+    assert!(err.is_err());
+}
+
+#[test]
+fn identical_file_at_suffix_2_verifies_exact_matched_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let dest = tmp.path().join("backup");
+    let data = tmp.path().join("appdata");
+
+    // Existing dest has DIFFERENT content at IMG_001.JPG, and IDENTICAL content at IMG_001_2.JPG!
+    write_bytes(&phone.join("DCIM/IMG_001.JPG"), b"exact-second-copy-bytes");
+    write_bytes(&dest.join("Photos/IMG_001.JPG"), b"completely-different-first-photo");
+    write_bytes(&dest.join("Photos/IMG_001_2.JPG"), b"exact-second-copy-bytes");
+
+    let cfg = AppConfig {
+        destination_dir: dest.clone(),
+        mode: TransferMode::MoveAndFreeSpace,
+        folder_layout: FolderLayout::ByType,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let mut backend = FolderMockBackend::new(phone.clone());
+    let mut manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let cancel = AtomicBool::new(false);
+    let (dev, items) = backend.scan_device(&devices[0].id, &cancel, &mut |_| {}).unwrap();
+
+    let summary = execute_transfer(&mut backend, &dev, &items, &cfg, &mut manifest, &cancel, |_| {});
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.skipped_count, 1);
+    assert_eq!(summary.verified_count, 1);
+    assert_eq!(summary.deleted_count, 1);
+    assert!(!phone.join("DCIM/IMG_001.JPG").exists());
+    assert!(!dest.join("Photos/IMG_001_3.JPG").exists());
 }

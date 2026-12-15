@@ -25,9 +25,9 @@ pub fn build_window_icon() -> IconData {
                 continue;
             }
 
-            let mut r = 17.0f32;
-            let mut g = 17.0f32;
-            let mut b = 19.0f32;
+            let mut r = 7.0f32;
+            let mut g = 7.0f32;
+            let mut b = 9.0f32;
 
             let in_phone_outer = (0.19..=0.45).contains(&fx) && (0.23..=0.77).contains(&fy);
             let in_phone_inner = (0.24..=0.40).contains(&fx) && (0.30..=0.69).contains(&fy);
@@ -41,9 +41,9 @@ pub fn build_window_icon() -> IconData {
             let head_dy = (fy - 0.50).abs();
             let in_head = (0.63..=0.83).contains(&fx) && head_dy <= (0.83 - fx) * 0.95;
             if in_shaft || in_head {
-                r = 59.0;
-                g = 130.0;
-                b = 246.0;
+                r = 24.0;
+                g = 242.0;
+                b = 96.0;
             }
 
             let idx = ((y * size + x) * 4) as usize;

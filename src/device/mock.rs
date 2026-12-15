@@ -1,5 +1,5 @@
 use crate::device::DeviceBackend;
-use crate::model::{DeviceInfo, DeviceItem, DeviceState, MediaKind};
+use crate::model::{DeviceInfo, DeviceItem, DeviceState, MediaKind, ScanProgress};
 use chrono::{DateTime, Utc};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -43,21 +43,60 @@ impl FolderMockBackend {
         format!("mock://{}", self.root.to_string_lossy())
     }
 
-    fn walk_dir(root: &Path, current: &Path, items: &mut Vec<DeviceItem>) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dir(
+        root: &Path,
+        current: &Path,
+        items: &mut Vec<DeviceItem>,
+        bytes_found: &mut u64,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(ScanProgress),
+        folders_scanned: &mut usize,
+        folders_total: usize,
+    ) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Scan cancelled by user".to_string());
+        }
         let entries = fs::read_dir(current)
             .map_err(|e| format!("Failed to read mock folder {}: {e}", current.display()))?;
 
         let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
         sorted.sort_by_key(|e| e.file_name());
 
+        let cur_rel = current
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+
         for entry in sorted {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Scan cancelled by user".to_string());
+            }
             let path = entry.path();
             let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
             if meta.is_dir() {
-                Self::walk_dir(root, &path, items)?;
+                Self::walk_dir(
+                    root,
+                    &path,
+                    items,
+                    bytes_found,
+                    cancel,
+                    on_progress,
+                    folders_scanned,
+                    folders_total,
+                )?;
+                *folders_scanned += 1;
+                on_progress(ScanProgress {
+                    stage: "Scanning iPhone folders".to_string(),
+                    current_folder: cur_rel.clone(),
+                    folders_scanned: (*folders_scanned).min(folders_total.max(1)),
+                    folders_total: folders_total.max(1),
+                    items_found: items.len(),
+                    bytes_found: *bytes_found,
+                });
             } else if meta.is_file() {
                 let rel = path
                     .strip_prefix(root)
@@ -76,6 +115,7 @@ impl FolderMockBackend {
                     .map(DateTime::<Utc>::from)
                     .unwrap_or_else(|_| Utc::now());
 
+                *bytes_found = bytes_found.saturating_add(meta.len());
                 items.push(DeviceItem {
                     object_id: rel.clone(),
                     persistent_id: format!("mock-puid:{rel}:{}", meta.len()),
@@ -112,10 +152,19 @@ impl DeviceBackend for FolderMockBackend {
         }])
     }
 
-    fn scan_device(&mut self, device_id: &str) -> Result<(DeviceInfo, Vec<DeviceItem>), String> {
+    fn scan_device(
+        &mut self,
+        device_id: &str,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(ScanProgress),
+    ) -> Result<(DeviceInfo, Vec<DeviceItem>), String> {
         if device_id != self.device_id() {
             return Err("Simulated device not found".to_string());
         }
+        on_progress(ScanProgress {
+            stage: "Connecting to iPhone...".to_string(),
+            ..ScanProgress::default()
+        });
         let mut info = self
             .list_devices()?
             .into_iter()
@@ -127,8 +176,28 @@ impl DeviceBackend for FolderMockBackend {
             return Ok((info, Vec::new()));
         }
 
+        let top_dirs = fs::read_dir(&self.root)
+            .map(|rd| {
+                rd.filter_map(Result::ok)
+                    .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(1)
+            .max(1);
+
         let mut items = Vec::new();
-        Self::walk_dir(&self.root, &self.root, &mut items)?;
+        let mut bytes_found = 0u64;
+        let mut folders_scanned = 0usize;
+        Self::walk_dir(
+            &self.root,
+            &self.root,
+            &mut items,
+            &mut bytes_found,
+            cancel,
+            on_progress,
+            &mut folders_scanned,
+            top_dirs,
+        )?;
         let used: u64 = items.iter().map(|i| i.size).sum();
         info.storage_free_bytes = info.storage_total_bytes.saturating_sub(used + 100 * 1024 * 1024 * 1024);
         Ok((info, items))

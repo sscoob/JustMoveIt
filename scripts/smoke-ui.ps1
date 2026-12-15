@@ -50,15 +50,24 @@ $ConfigJson = @{
     mode = "MoveAndFreeSpace"
     folder_layout = "ArchiveTimeline"
     archive_start_year = 2024
-    age_filter = "All"
+    age_filter = "Custom"
+    custom_filter = @{
+        date_mode = "BeforeDate"
+        older_than_days = 60
+        before_date = "2026-09-15"
+        from_date = "2025-01-01"
+        to_date = "2026-09-15"
+        min_size_mb = 0
+    }
     include_photos = $true
     include_videos = $true
     include_sidecars = $true
     include_other_files = $true
     keep_awake = $true
     sound_on_complete = $false
-    dark_mode = $false
-} | ConvertTo-Json
+    dark_mode = $true
+    ui_version = 2
+} | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $DataDir "config.json"), $ConfigJson, [System.Text.Encoding]::UTF8)
 
 Add-Type -AssemblyName System.Drawing
@@ -149,7 +158,7 @@ Capture-AppTab -TabName "wifi" -OutFile (Join-Path $OutDir "02-wifi-files.png") 
 Capture-AppTab -TabName "organize" -OutFile (Join-Path $OutDir "03-organize-pc.png") -ExtraArgs @("--pc-source", "`"$MessyPc`"")
 Capture-AppTab -TabName "settings" -OutFile (Join-Path $OutDir "04-settings.png") -ExtraArgs @()
 
-$DarkConfig = @{
+$LightConfig = @{
     destination_dir = $ArchiveDir
     mode = "MoveAndFreeSpace"
     folder_layout = "ArchiveTimeline"
@@ -161,9 +170,10 @@ $DarkConfig = @{
     include_other_files = $true
     keep_awake = $true
     sound_on_complete = $false
-    dark_mode = $true
+    dark_mode = $false
+    ui_version = 2
 } | ConvertTo-Json
-[System.IO.File]::WriteAllText((Join-Path $DataDir "config.json"), $DarkConfig, [System.Text.Encoding]::UTF8)
-Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "05-usb-sync-dark.png") -ExtraArgs @()
+[System.IO.File]::WriteAllText((Join-Path $DataDir "config.json"), $LightConfig, [System.Text.Encoding]::UTF8)
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "05-usb-sync-light.png") -ExtraArgs @()
 
 Write-Host "UI visual smoke complete."

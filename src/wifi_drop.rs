@@ -324,7 +324,10 @@ fn handle_client(
             // Stage on destination volume first so we can read EXIF/MP4 capture date before sorting!
             let staging = dest_dir.join(".jmi-staging");
             if let Err(e) = fs::create_dir_all(&staging) {
-                let msg = format!(r#"{{"ok":false,"error":"Cannot create folder: {e}"}}"#);
+                let msg = format!(
+                    r#"{{"ok":false,"error":"Cannot create folder: {}"}}"#,
+                    escape_json(&e.to_string())
+                );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
             }
@@ -335,7 +338,10 @@ fn handle_client(
             let mut out = match File::create(&part_path) {
                 Ok(f) => f,
                 Err(e) => {
-                    let msg = format!(r#"{{"ok":false,"error":"Cannot write file: {e}"}}"#);
+                    let msg = format!(
+                        r#"{{"ok":false,"error":"Cannot write file: {}"}}"#,
+                        escape_json(&e.to_string())
+                    );
                     send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                     return Ok(());
                 }
@@ -353,7 +359,10 @@ fn handle_client(
                     Ok(n) => {
                         if let Err(e) = out.write_all(&buf[..n]) {
                             let _ = fs::remove_file(&part_path);
-                            let msg = format!(r#"{{"ok":false,"error":"Disk write error: {e}"}}"#);
+                            let msg = format!(
+                                r#"{{"ok":false,"error":"Disk write error: {}"}}"#,
+                                escape_json(&e.to_string())
+                            );
                             send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                             return Ok(());
                         }
@@ -363,7 +372,10 @@ fn handle_client(
                     }
                     Err(e) => {
                         let _ = fs::remove_file(&part_path);
-                        let msg = format!(r#"{{"ok":false,"error":"Upload interrupted: {e}"}}"#);
+                        let msg = format!(
+                            r#"{{"ok":false,"error":"Upload interrupted: {}"}}"#,
+                            escape_json(&e.to_string())
+                        );
                         send_response(&mut write_stream, 400, "application/json", msg.as_bytes());
                         return Ok(());
                     }
@@ -411,15 +423,35 @@ fn handle_client(
 
             if let Err(e) = fs::create_dir_all(&folder) {
                 let _ = fs::remove_file(&part_path);
-                let msg = format!(r#"{{"ok":false,"error":"Cannot create folder: {e}"}}"#);
+                let msg = format!(
+                    r#"{{"ok":false,"error":"Cannot create folder: {}"}}"#,
+                    escape_json(&e.to_string())
+                );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
             }
 
-            let final_path = unique_dest_path(&folder.join(&safe_name));
-            if let Err(e) = fs::rename(&part_path, &final_path) {
+            let mut final_path = unique_dest_path(&folder.join(&safe_name));
+            let mut renamed = false;
+            let mut last_err = String::new();
+            for _ in 0..5 {
+                match fs::rename(&part_path, &final_path) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                        final_path = unique_dest_path(&folder.join(&safe_name));
+                    }
+                }
+            }
+            if !renamed {
                 let _ = fs::remove_file(&part_path);
-                let msg = format!(r#"{{"ok":false,"error":"Finalize failed: {e}"}}"#);
+                let msg = format!(
+                    r#"{{"ok":false,"error":"Finalize failed: {}"}}"#,
+                    escape_json(&last_err)
+                );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
             }

@@ -1,4 +1,4 @@
-use crate::model::{AgeFilter, FolderLayout, TransferMode};
+use crate::model::{AgeFilter, CustomFilter, FolderLayout, TransferMode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ pub struct AppConfig {
     pub folder_layout: FolderLayout,
     pub archive_start_year: i32,
     pub age_filter: AgeFilter,
+    pub custom_filter: CustomFilter,
     pub include_photos: bool,
     pub include_videos: bool,
     pub include_sidecars: bool,
@@ -18,6 +19,7 @@ pub struct AppConfig {
     pub keep_awake: bool,
     pub sound_on_complete: bool,
     pub dark_mode: bool,
+    pub ui_version: u32,
 }
 
 impl Default for AppConfig {
@@ -28,13 +30,15 @@ impl Default for AppConfig {
             folder_layout: FolderLayout::ArchiveTimeline,
             archive_start_year: 2024,
             age_filter: AgeFilter::All,
+            custom_filter: CustomFilter::default(),
             include_photos: true,
             include_videos: true,
             include_sidecars: true,
             include_other_files: true,
             keep_awake: true,
             sound_on_complete: true,
-            dark_mode: false,
+            dark_mode: true,
+            ui_version: 2,
         }
     }
 }
@@ -77,7 +81,13 @@ impl AppConfig {
             return Self::default();
         };
         let clean = raw.trim_start_matches('\u{feff}');
-        serde_json::from_str(clean).unwrap_or_default()
+        let mut cfg: Self = serde_json::from_str(clean).unwrap_or_default();
+        // One-time upgrade from v1.x light default to v1.2 OLED dark theme
+        if cfg.ui_version < 2 {
+            cfg.dark_mode = true;
+            cfg.ui_version = 2;
+        }
+        cfg
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {

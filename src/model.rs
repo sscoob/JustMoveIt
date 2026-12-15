@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Duration, Local, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -74,19 +74,170 @@ pub enum AgeFilter {
     KeepCurrentMonth,
     OlderThan30Days,
     OlderThan90Days,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CustomDateMode {
+    #[default]
+    OlderThanDays,
+    BeforeDate,
+    DateRange,
+    AnyDate,
+}
+
+impl CustomDateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CustomDateMode::OlderThanDays => "Older than N days",
+            CustomDateMode::BeforeDate => "Before date",
+            CustomDateMode::DateRange => "Date range",
+            CustomDateMode::AnyDate => "Any date",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomFilter {
+    pub date_mode: CustomDateMode,
+    pub older_than_days: u32,
+    pub before_date: String,
+    pub from_date: String,
+    pub to_date: String,
+    pub min_size_mb: u32,
+}
+
+impl Default for CustomFilter {
+    fn default() -> Self {
+        let now = Local::now().date_naive();
+        let before = now - Duration::days(60);
+        let from = now - Duration::days(365);
+        Self {
+            date_mode: CustomDateMode::OlderThanDays,
+            older_than_days: 60,
+            before_date: before.format("%Y-%m-%d").to_string(),
+            from_date: from.format("%Y-%m-%d").to_string(),
+            to_date: before.format("%Y-%m-%d").to_string(),
+            min_size_mb: 0,
+        }
+    }
+}
+
+impl CustomFilter {
+    pub fn parse_date(raw: &str) -> Option<NaiveDate> {
+        let s = raw.trim();
+        NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .or_else(|_| NaiveDate::parse_from_str(s, "%Y/%m/%d"))
+            .ok()
+    }
+
+    pub fn validation_error(&self) -> Option<String> {
+        match self.date_mode {
+            CustomDateMode::OlderThanDays | CustomDateMode::AnyDate => None,
+            CustomDateMode::BeforeDate => {
+                if Self::parse_date(&self.before_date).is_none() {
+                    Some("Use YYYY-MM-DD format (example: 2026-09-15).".to_string())
+                } else {
+                    None
+                }
+            }
+            CustomDateMode::DateRange => {
+                let from = Self::parse_date(&self.from_date);
+                let to = Self::parse_date(&self.to_date);
+                match (from, to) {
+                    (None, _) => Some("Start date must be YYYY-MM-DD (example: 2025-01-01).".to_string()),
+                    (_, None) => Some("End date must be YYYY-MM-DD (example: 2026-09-15).".to_string()),
+                    (Some(f), Some(t)) if f > t => {
+                        Some("Start date must be on or before end date.".to_string())
+                    }
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    pub fn matches_date(&self, created_at: DateTime<Utc>, now_utc: DateTime<Utc>) -> bool {
+        match self.date_mode {
+            CustomDateMode::AnyDate => true,
+            CustomDateMode::OlderThanDays => {
+                created_at <= now_utc - Duration::days(self.older_than_days as i64)
+            }
+            CustomDateMode::BeforeDate => {
+                let Some(cutoff) = Self::parse_date(&self.before_date) else {
+                    return true;
+                };
+                created_at.with_timezone(&Local).date_naive() < cutoff
+            }
+            CustomDateMode::DateRange => {
+                let (Some(from), Some(to)) = (
+                    Self::parse_date(&self.from_date),
+                    Self::parse_date(&self.to_date),
+                ) else {
+                    return true;
+                };
+                let d = created_at.with_timezone(&Local).date_naive();
+                d >= from && d <= to
+            }
+        }
+    }
+
+    pub fn matches_size(&self, size_bytes: u64) -> bool {
+        if self.min_size_mb == 0 {
+            return true;
+        }
+        size_bytes >= (self.min_size_mb as u64).saturating_mul(1024 * 1024)
+    }
+
+    pub fn summary_label(&self) -> String {
+        let mut parts = Vec::new();
+        match self.date_mode {
+            CustomDateMode::OlderThanDays => {
+                parts.push(format!("Older than {}d", self.older_than_days));
+            }
+            CustomDateMode::BeforeDate => {
+                parts.push(format!("Before {}", self.before_date.trim()));
+            }
+            CustomDateMode::DateRange => {
+                parts.push(format!(
+                    "{} → {}",
+                    self.from_date.trim(),
+                    self.to_date.trim()
+                ));
+            }
+            CustomDateMode::AnyDate => {
+                parts.push("Any date".to_string());
+            }
+        }
+        if self.min_size_mb > 0 {
+            parts.push(format!("≥ {} MB", self.min_size_mb));
+        }
+        parts.join(" · ")
+    }
 }
 
 impl AgeFilter {
     pub fn label(self) -> &'static str {
         match self {
             AgeFilter::All => "All new items",
-            AgeFilter::KeepCurrentMonth => "Keep this month on iPhone",
-            AgeFilter::OlderThan30Days => "Older than 30 days",
-            AgeFilter::OlderThan90Days => "Older than 90 days",
+            AgeFilter::KeepCurrentMonth => "Keep this month",
+            AgeFilter::OlderThan30Days => "Older than 30d",
+            AgeFilter::OlderThan90Days => "Older than 90d",
+            AgeFilter::Custom => "Custom",
         }
     }
 
     pub fn matches(self, created_at: DateTime<Utc>, now_utc: DateTime<Utc>) -> bool {
+        self.matches_with_custom(created_at, 0, now_utc, None)
+    }
+
+    pub fn matches_with_custom(
+        self,
+        created_at: DateTime<Utc>,
+        size_bytes: u64,
+        now_utc: DateTime<Utc>,
+        custom: Option<&CustomFilter>,
+    ) -> bool {
         match self {
             AgeFilter::All => true,
             AgeFilter::KeepCurrentMonth => {
@@ -96,8 +247,22 @@ impl AgeFilter {
             }
             AgeFilter::OlderThan30Days => created_at <= now_utc - Duration::days(30),
             AgeFilter::OlderThan90Days => created_at <= now_utc - Duration::days(90),
+            AgeFilter::Custom => match custom {
+                Some(cf) => cf.matches_date(created_at, now_utc) && cf.matches_size(size_bytes),
+                None => true,
+            },
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanProgress {
+    pub stage: String,
+    pub current_folder: String,
+    pub folders_scanned: usize,
+    pub folders_total: usize,
+    pub items_found: usize,
+    pub bytes_found: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

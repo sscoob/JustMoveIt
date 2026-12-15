@@ -95,8 +95,8 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("JustMoveIt")
-            .with_inner_size([840.0, 670.0])
-            .with_min_inner_size([700.0, 560.0])
+            .with_inner_size([900.0, 720.0])
+            .with_min_inner_size([760.0, 580.0])
             .with_icon(build_window_icon()),
         ..Default::default()
     };
@@ -152,7 +152,8 @@ fn run_diagnose(data_dir: &std::path::Path) {
         let Some(dev) = devs.first() else {
             return;
         };
-        let (info, items) = match wpd.scan_device(&dev.id) {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (info, items) = match wpd.scan_device(&dev.id, &cancel, &mut |_| {}) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("scan_device failed: {e}");
@@ -299,7 +300,8 @@ fn run_cli_sync(data_dir: &std::path::Path) {
                 std::process::exit(1);
             }
         };
-        let (dev, items) = match wpd.scan_device(&devs[0].id) {
+        let scan_cancel = AtomicBool::new(false);
+        let (dev, items) = match wpd.scan_device(&devs[0].id, &scan_cancel, &mut |_| {}) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("scan_device failed: {e}");
@@ -380,7 +382,8 @@ fn run_cleanup_verified_old(data_dir: &std::path::Path) {
         let mut wpd = justmoveit::device::wpd::WpdBackend::new().expect("WPD init");
         let devs = wpd.list_devices().expect("list_devices");
         let dev = devs.first().expect("no iPhone");
-        let (_, items) = wpd.scan_device(&dev.id).expect("scan");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (_, items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("scan");
         let cutoff = Utc::now() - chrono::Duration::days(90);
 
         let old_items: Vec<_> = items.into_iter().filter(|i| i.created_at <= cutoff).collect();
@@ -427,7 +430,7 @@ fn run_cleanup_verified_old(data_dir: &std::path::Path) {
             println!("Testing delete on original first: {} (id={}, size={})", first.name, first.object_id, format_bytes(first.size));
             let res = wpd.delete_item(&dev.id, &first.object_id);
             println!("  Delete result: {:?}", res);
-            let (_, after_items) = wpd.scan_device(&dev.id).expect("rescan");
+            let (_, after_items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("rescan");
             let still_there = after_items.iter().any(|x| x.name == first.name && x.size == first.size);
             println!("  Still on iPhone after rescan? {}", still_there);
             if still_there {
@@ -445,7 +448,7 @@ fn run_cleanup_verified_old(data_dir: &std::path::Path) {
                 Err(_) => err_cnt += 1,
             }
         }
-        let (_, final_items) = wpd.scan_device(&dev.id).expect("final rescan");
+        let (_, final_items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("final rescan");
         let remaining_old = final_items.iter().filter(|i| i.created_at <= cutoff).count();
         println!("Cleanup done: delete_ok={ok_cnt}, delete_err={err_cnt}, remaining_pre_sept15={remaining_old}");
     }

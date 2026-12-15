@@ -1,10 +1,11 @@
 use crate::device::{friendly_wpd_error, is_apple_device, DeviceBackend};
-use crate::model::{DeviceInfo, DeviceItem, DeviceState, MediaKind};
+use crate::model::{DeviceInfo, DeviceItem, DeviceState, MediaKind, ScanProgress};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::PortableDevices::{
@@ -223,7 +224,17 @@ impl DeviceBackend for WpdBackend {
         }
     }
 
-    fn scan_device(&mut self, device_id: &str) -> Result<(DeviceInfo, Vec<DeviceItem>), String> {
+    fn scan_device(
+        &mut self,
+        device_id: &str,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(ScanProgress),
+    ) -> Result<(DeviceInfo, Vec<DeviceItem>), String> {
+        on_progress(ScanProgress {
+            stage: "Connecting to iPhone...".to_string(),
+            ..ScanProgress::default()
+        });
+
         let mut info = self.query_device_metadata(device_id);
         let device = self.ensure_open(device_id)?;
 
@@ -238,14 +249,25 @@ impl DeviceBackend for WpdBackend {
             let item_keys = build_item_property_keys()?;
             let storage_keys = build_storage_property_keys()?;
 
+            on_progress(ScanProgress {
+                stage: "Reading iPhone storage folders...".to_string(),
+                ..ScanProgress::default()
+            });
+
             let mut items = Vec::new();
             let mut found_any_storage = false;
             let mut total_capacity: u64 = 0;
             let mut total_free: u64 = 0;
+            let mut folders_seen: usize = 0;
 
             let root_children = enum_child_ids(&content, "DEVICE")?;
+
+            // Pre-collect top-level folder list so we can render a real determinate progress bar!
+            let mut top_work: Vec<(String, String)> = Vec::new();
             for child_id in root_children {
-                // Check storage info on top-level functional objects (e.g. "Internal Storage")
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Scan cancelled by user".to_string());
+                }
                 if let Ok(sv) = read_values(&props, &child_id, &storage_keys) {
                     if let Ok(cap) = sv.GetUnsignedLargeIntegerValue(&WPD_STORAGE_CAPACITY) {
                         total_capacity = total_capacity.saturating_add(cap);
@@ -255,22 +277,102 @@ impl DeviceBackend for WpdBackend {
                     }
                 }
                 found_any_storage = true;
+
+                let storage_name = read_values(&props, &child_id, &item_keys)
+                    .ok()
+                    .map(|v| {
+                        let o = get_prop_string(&v, &WPD_OBJECT_ORIGINAL_FILE_NAME);
+                        if !o.is_empty() {
+                            o
+                        } else {
+                            get_prop_string(&v, &WPD_OBJECT_NAME)
+                        }
+                    })
+                    .unwrap_or_else(|| "Internal Storage".to_string());
+
+                if let Ok(storage_children) = enum_child_ids(&content, &child_id) {
+                    if storage_children.len() == 1 {
+                        // Common iOS layout: Internal Storage -> DCIM -> 202509__, 202510__, ...
+                        let only_id = &storage_children[0];
+                        if let Ok(v) = read_values(&props, only_id, &item_keys) {
+                            let is_dir = matches!(
+                                v.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE).ok(),
+                                Some(g) if g == WPD_CONTENT_TYPE_FOLDER || g == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT
+                            );
+                            if is_dir {
+                                let sub_name = {
+                                    let o = get_prop_string(&v, &WPD_OBJECT_ORIGINAL_FILE_NAME);
+                                    if !o.is_empty() { o } else { get_prop_string(&v, &WPD_OBJECT_NAME) }
+                                };
+                                let rel = format!("{storage_name}/{sub_name}");
+                                if let Ok(dcim_children) = enum_child_ids(&content, only_id) {
+                                    folders_seen += dcim_children.len();
+                                    for dcid in dcim_children {
+                                        top_work.push((dcid, rel.clone()));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    folders_seen += storage_children.len();
+                    for scid in storage_children {
+                        top_work.push((scid, storage_name.clone()));
+                    }
+                }
+            }
+
+            let folders_total = top_work.len();
+            let mut bytes_found = 0u64;
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+            on_progress(ScanProgress {
+                stage: "Scanning iPhone folders".to_string(),
+                current_folder: String::new(),
+                folders_scanned: 0,
+                folders_total,
+                items_found: 0,
+                bytes_found: 0,
+            });
+
+            for (idx, (obj_id, parent_rel)) in top_work.into_iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Scan cancelled by user".to_string());
+                }
                 walk_wpd_object(
                     &content,
                     &props,
                     &item_keys,
-                    &child_id,
-                    "",
+                    &obj_id,
+                    &parent_rel,
                     &mut items,
+                    &mut bytes_found,
                     0,
+                    cancel,
+                    idx,
+                    folders_total,
+                    &mut last_emit,
+                    on_progress,
                 )?;
+                on_progress(ScanProgress {
+                    stage: "Scanning iPhone folders".to_string(),
+                    current_folder: parent_rel,
+                    folders_scanned: idx + 1,
+                    folders_total,
+                    items_found: items.len(),
+                    bytes_found,
+                });
             }
 
             info.storage_total_bytes = total_capacity;
             info.storage_free_bytes = total_free;
 
-            // On a locked/untrusted iPhone, WPD opens cleanly but exposes 0 storages or 0 items under Internal Storage
-            if info.is_apple && (!found_any_storage || items.is_empty()) {
+            // On a locked/untrusted iPhone, WPD opens cleanly but exposes 0 storages or 0 folders & 0 capacity.
+            // If an unlocked iPhone genuinely has 0 photos left, storage capacity is still > 0!
+            if info.is_apple
+                && (!found_any_storage
+                    || (items.is_empty() && total_capacity == 0 && folders_seen == 0))
+            {
                 info.state = DeviceState::LockedOrUntrusted;
             } else {
                 info.state = DeviceState::Ready;
@@ -505,6 +607,7 @@ unsafe fn enum_child_ids(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn walk_wpd_object(
     content: &IPortableDeviceContent,
     props: &IPortableDeviceProperties,
@@ -512,8 +615,17 @@ unsafe fn walk_wpd_object(
     object_id: &str,
     parent_rel: &str,
     items: &mut Vec<DeviceItem>,
+    bytes_found: &mut u64,
     depth: usize,
+    cancel: &AtomicBool,
+    folders_scanned: usize,
+    folders_total: usize,
+    last_emit: &mut Instant,
+    on_progress: &mut dyn FnMut(ScanProgress),
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Scan cancelled by user".to_string());
+    }
     if depth > 16 {
         return Ok(());
     }
@@ -546,9 +658,35 @@ unsafe fn walk_wpd_object(
             format!("{parent_rel}/{display_name}")
         };
 
+        if last_emit.elapsed() >= Duration::from_millis(60) {
+            *last_emit = Instant::now();
+            on_progress(ScanProgress {
+                stage: "Scanning iPhone folders".to_string(),
+                current_folder: next_rel.clone(),
+                folders_scanned,
+                folders_total,
+                items_found: items.len(),
+                bytes_found: *bytes_found,
+            });
+        }
+
         if let Ok(children) = enum_child_ids(content, object_id) {
             for cid in children {
-                walk_wpd_object(content, props, keys, &cid, &next_rel, items, depth + 1)?;
+                walk_wpd_object(
+                    content,
+                    props,
+                    keys,
+                    &cid,
+                    &next_rel,
+                    items,
+                    bytes_found,
+                    depth + 1,
+                    cancel,
+                    folders_scanned,
+                    folders_total,
+                    last_emit,
+                    on_progress,
+                )?;
             }
         }
         return Ok(());
@@ -578,6 +716,7 @@ unsafe fn walk_wpd_object(
         .or_else(|| get_prop_datetime(&values, &WPD_OBJECT_DATE_MODIFIED))
         .unwrap_or_else(Utc::now);
 
+    *bytes_found = bytes_found.saturating_add(size);
     items.push(DeviceItem {
         object_id: object_id.to_string(),
         persistent_id,
@@ -588,6 +727,18 @@ unsafe fn walk_wpd_object(
         created_at,
         can_delete,
     });
+
+    if last_emit.elapsed() >= Duration::from_millis(80) {
+        *last_emit = Instant::now();
+        on_progress(ScanProgress {
+            stage: "Scanning iPhone folders".to_string(),
+            current_folder: parent_rel.to_string(),
+            folders_scanned,
+            folders_total,
+            items_found: items.len(),
+            bytes_found: *bytes_found,
+        });
+    }
 
     Ok(())
 }

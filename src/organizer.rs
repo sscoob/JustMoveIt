@@ -2,12 +2,12 @@ use crate::archive::{extract_media_date, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::engine::{
     build_sidecar_pair_map, effective_category_and_date, item_enabled, resolve_item_destination,
-    resolve_unique_or_identical, sha256_file,
+    resolve_unique_or_identical, sha256_file, DestResolution,
 };
 use crate::manifest::SyncManifest;
 use crate::model::{
-    ActivityRecord, DeviceItem, FolderPlanEntry, MediaKind, TransferMode, TransferProgress,
-    TransferSummary,
+    ActivityRecord, DeviceItem, FolderPlanEntry, MediaKind, ScanProgress, TransferMode,
+    TransferProgress, TransferSummary,
 };
 use crate::system::{play_done_chime, KeepAwakeGuard};
 use chrono::{DateTime, Utc};
@@ -43,13 +43,59 @@ pub struct LocalOrganizePlan {
 /// Scans any messy PC folder (e.g. Downloads or an old dump) and plans exact chronological sorting
 /// into the user's archive structure using true EXIF / MP4 dates!
 pub fn scan_local_folder(source_dir: &Path, cfg: &AppConfig) -> Result<LocalOrganizePlan, String> {
+    let cancel = AtomicBool::new(false);
+    scan_local_folder_with_progress(source_dir, cfg, &cancel, &mut |_| {})
+}
+
+pub fn scan_local_folder_with_progress(
+    source_dir: &Path,
+    cfg: &AppConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(ScanProgress),
+) -> Result<LocalOrganizePlan, String> {
     if !source_dir.exists() || !source_dir.is_dir() {
         return Err(format!("Folder does not exist: {}", source_dir.display()));
     }
 
+    on_progress(ScanProgress {
+        stage: "Scanning PC folder...".to_string(),
+        current_folder: source_dir.to_string_lossy().to_string(),
+        ..ScanProgress::default()
+    });
+
+    let top_entries = fs::read_dir(source_dir)
+        .map_err(|e| format!("Failed reading folder {}: {e}", source_dir.display()))?
+        .filter_map(Result::ok)
+        .count()
+        .max(1);
+
     let canon_dest = fs::canonicalize(&cfg.destination_dir).ok();
     let mut raw_entries: Vec<(PathBuf, DeviceItem)> = Vec::new();
-    walk_local_dir(source_dir, source_dir, canon_dest.as_deref(), &mut raw_entries)?;
+    let mut bytes_found = 0u64;
+    let mut top_done = 0usize;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    walk_local_dir(
+        source_dir,
+        source_dir,
+        canon_dest.as_deref(),
+        &mut raw_entries,
+        &mut bytes_found,
+        true,
+        &mut top_done,
+        top_entries,
+        cancel,
+        &mut last_emit,
+        on_progress,
+    )?;
+
+    on_progress(ScanProgress {
+        stage: "Building sort preview...".to_string(),
+        current_folder: String::new(),
+        folders_scanned: top_entries,
+        folders_total: top_entries,
+        items_found: raw_entries.len(),
+        bytes_found,
+    });
 
     let all_device_items: Vec<DeviceItem> = raw_entries.iter().map(|(_, d)| d.clone()).collect();
     let sidecar_pairs = build_sidecar_pair_map(&all_device_items);
@@ -62,6 +108,9 @@ pub fn scan_local_folder(source_dir: &Path, cfg: &AppConfig) -> Result<LocalOrga
     let mut folder_map: BTreeMap<String, FolderPlanEntry> = BTreeMap::new();
 
     for (src_path, item) in raw_entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Scan cancelled by user".to_string());
+        }
         if !item_enabled(item.kind, cfg) {
             continue;
         }
@@ -75,9 +124,11 @@ pub fn scan_local_folder(source_dir: &Path, cfg: &AppConfig) -> Result<LocalOrga
             &archive_index,
         );
 
-        // Never plan moving a file onto itself
-        if fs::canonicalize(&src_path).ok() == fs::canonicalize(&dest_file).ok() {
-            continue;
+        // Never plan moving a file onto itself (guard against None == None)
+        if let (Ok(a), Ok(b)) = (fs::canonicalize(&src_path), fs::canonicalize(&dest_file)) {
+            if a == b {
+                continue;
+            }
         }
 
         match item.kind {
@@ -127,12 +178,23 @@ pub fn scan_local_folder(source_dir: &Path, cfg: &AppConfig) -> Result<LocalOrga
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_local_dir(
     root: &Path,
     current: &Path,
     skip_dest: Option<&Path>,
     out: &mut Vec<(PathBuf, DeviceItem)>,
+    bytes_found: &mut u64,
+    is_top: bool,
+    top_done: &mut usize,
+    top_total: usize,
+    cancel: &AtomicBool,
+    last_emit: &mut Instant,
+    on_progress: &mut dyn FnMut(ScanProgress),
 ) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Scan cancelled by user".to_string());
+    }
     if let Some(dest) = skip_dest {
         if fs::canonicalize(current).ok().as_deref() == Some(dest) {
             return Ok(());
@@ -144,17 +206,43 @@ fn walk_local_dir(
     let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
     sorted.sort_by_key(|e| e.file_name());
 
+    let cur_rel = current
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+
     for entry in sorted {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Scan cancelled by user".to_string());
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') || name.ends_with(".jmi-part") {
+            if is_top {
+                *top_done += 1;
+            }
             continue;
         }
         let Ok(meta) = entry.metadata() else {
+            if is_top {
+                *top_done += 1;
+            }
             continue;
         };
         if meta.is_dir() {
-            walk_local_dir(root, &path, skip_dest, out)?;
+            walk_local_dir(
+                root,
+                &path,
+                skip_dest,
+                out,
+                bytes_found,
+                false,
+                top_done,
+                top_total,
+                cancel,
+                last_emit,
+                on_progress,
+            )?;
         } else if meta.is_file() {
             let rel_folder = path
                 .parent()
@@ -168,6 +256,7 @@ fn walk_local_dir(
                 .unwrap_or_else(|_| Utc::now());
             let true_date = extract_media_date(&path, fallback_dt);
 
+            *bytes_found = bytes_found.saturating_add(meta.len());
             let item = DeviceItem {
                 object_id: path.to_string_lossy().to_string(),
                 persistent_id: String::new(),
@@ -179,6 +268,21 @@ fn walk_local_dir(
                 can_delete: true,
             };
             out.push((path, item));
+        }
+
+        if is_top {
+            *top_done += 1;
+        }
+        if last_emit.elapsed() >= Duration::from_millis(70) {
+            *last_emit = Instant::now();
+            on_progress(ScanProgress {
+                stage: "Reading dates & EXIF metadata".to_string(),
+                current_folder: cur_rel.clone(),
+                folders_scanned: (*top_done).min(top_total),
+                folders_total: top_total,
+                items_found: out.len(),
+                bytes_found: *bytes_found,
+            });
         }
     }
 
@@ -275,7 +379,7 @@ pub fn execute_local_organize(
         };
 
         let target_path = match resolve_unique_or_identical(&item.planned_dest, src_size, &src_sha) {
-            Ok(Some(dest)) => {
+            Ok(DestResolution::WriteTo(dest)) => {
                 let part = parent.join(format!(".{}.{idx}.jmi-part", item.device_item.name));
                 if let Err(e) = copy_stream_cancellable(&item.source_path, &part, cancel) {
                     let _ = fs::remove_file(&part);
@@ -303,9 +407,9 @@ pub fn execute_local_organize(
                 summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
                 dest
             }
-            Ok(None) => {
+            Ok(DestResolution::AlreadyIdentical(existing_path)) => {
                 summary.skipped_count += 1;
-                item.planned_dest.clone()
+                existing_path
             }
             Err(e) => {
                 summary.failed_count += 1;

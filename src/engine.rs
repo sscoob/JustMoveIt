@@ -4,8 +4,8 @@ use crate::device::DeviceBackend;
 use crate::manifest::{ManifestEntry, SyncManifest};
 use crate::model::{
     format_bytes, sanitize_filename, ActivityRecord, DeviceInfo, DeviceItem, DeviceState,
-    FolderLayout, FolderPlanEntry, MediaKind, ScanResult, TransferMode, TransferProgress,
-    TransferSummary,
+    FolderLayout, FolderPlanEntry, MediaKind, ScanProgress, ScanResult, TransferMode,
+    TransferProgress, TransferSummary,
 };
 use crate::system::{free_disk_space_bytes, play_done_chime, KeepAwakeGuard};
 use chrono::{DateTime, Datelike, Local, Utc};
@@ -189,24 +189,30 @@ pub fn resolve_item_destination(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DestResolution {
+    WriteTo(PathBuf),
+    AlreadyIdentical(PathBuf),
+}
+
 /// Resolves a destination path cleanly:
-/// - If `desired` does not exist -> `Ok(Some(desired))`
-/// - If `desired` exists and matches exact size + SHA-256 -> `Ok(None)` (already identical on disk!)
+/// - If `desired` does not exist -> `Ok(DestResolution::WriteTo(desired))`
+/// - If `desired` (or a `_2`..`_9999` sibling) exists and matches exact size + SHA-256 -> `Ok(DestResolution::AlreadyIdentical(matched_path))`
 /// - Otherwise picks `stem_2.ext`, `stem_3.ext`, ... without ever overwriting existing files.
 pub fn resolve_unique_or_identical(
     desired: &Path,
     expected_size: u64,
     expected_hash: &str,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<DestResolution, String> {
     if !desired.exists() {
-        return Ok(Some(desired.to_path_buf()));
+        return Ok(DestResolution::WriteTo(desired.to_path_buf()));
     }
 
     if let Ok(meta) = fs::metadata(desired) {
         if meta.len() == expected_size {
             if let Ok((_, existing_hash)) = sha256_file(desired) {
                 if existing_hash == expected_hash {
-                    return Ok(None);
+                    return Ok(DestResolution::AlreadyIdentical(desired.to_path_buf()));
                 }
             }
         }
@@ -226,13 +232,13 @@ pub fn resolve_unique_or_identical(
         };
         let candidate = parent.join(candidate_name);
         if !candidate.exists() {
-            return Ok(Some(candidate));
+            return Ok(DestResolution::WriteTo(candidate));
         }
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.len() == expected_size {
                 if let Ok((_, h)) = sha256_file(&candidate) {
                     if h == expected_hash {
-                        return Ok(None);
+                        return Ok(DestResolution::AlreadyIdentical(candidate));
                     }
                 }
             }
@@ -296,7 +302,12 @@ pub fn build_scan_result(
 
         let (eff_cat, eff_date) = effective_category_and_date(item, &sidecar_pairs);
 
-        if !cfg.age_filter.matches(eff_date, now_utc) {
+        if !cfg.age_filter.matches_with_custom(
+            eff_date,
+            item.size,
+            now_utc,
+            Some(&cfg.custom_filter),
+        ) {
             res.filtered_out_by_age_count += 1;
             continue;
         }
@@ -487,10 +498,14 @@ pub fn execute_transfer(
         if cfg.mode == TransferMode::MoveAndFreeSpace {
             if let Some(prev) = manifest.find_existing(item).cloned() {
                 let prev_path = PathBuf::from(&prev.dest_path);
-                if !prev.sha256.is_empty() && prev_path.exists() {
+                if !prev.sha256.is_empty()
+                    && prev_path.exists()
+                    && (item.size == 0 || prev.size == item.size)
+                {
                     if let Ok((disk_size, disk_sha)) = sha256_file(&prev_path) {
                         if disk_size == prev.size && disk_sha == prev.sha256 {
                             bytes_done_overall = bytes_done_overall.saturating_add(disk_size);
+                            let safe_total = total_bytes.max(bytes_done_overall);
                             summary.skipped_count += 1;
                             summary.verified_count += 1;
 
@@ -499,7 +514,7 @@ pub fn execute_transfer(
                                 current_index: idx + 1,
                                 total_items,
                                 bytes_done: bytes_done_overall,
-                                total_bytes,
+                                total_bytes: safe_total,
                                 current_file: item.name.clone(),
                                 current_folder: initial_rel_dir.clone(),
                                 stage: "Freeing space (already backed up)".to_string(),
@@ -683,7 +698,7 @@ pub fn execute_transfer(
 
         // Collision-safe final path resolution
         let final_path = match resolve_unique_or_identical(&desired_path, written_bytes, &expected_sha) {
-            Ok(Some(target)) => {
+            Ok(DestResolution::WriteTo(target)) => {
                 if let Err(e) = fs::rename(&part_path, &target) {
                     let _ = fs::remove_file(&part_path);
                     summary.failed_count += 1;
@@ -702,11 +717,11 @@ pub fn execute_transfer(
                 summary.bytes_copied = summary.bytes_copied.saturating_add(written_bytes);
                 target
             }
-            Ok(None) => {
+            Ok(DestResolution::AlreadyIdentical(existing_path)) => {
                 // Exact identical file already exists in your archive! Clean up temp file.
                 let _ = fs::remove_file(&part_path);
                 summary.skipped_count += 1;
-                desired_path.clone()
+                existing_path
             }
             Err(e) => {
                 let _ = fs::remove_file(&part_path);
@@ -718,11 +733,12 @@ pub fn execute_transfer(
 
         // Independent disk readback verification before ever deleting from iPhone!
         let sec = start_time.elapsed().as_secs_f64().max(0.05);
+        let safe_total = total_bytes.max(bytes_done_overall);
         on_progress(TransferProgress {
             current_index: idx + 1,
             total_items,
             bytes_done: bytes_done_overall,
-            total_bytes,
+            total_bytes: safe_total,
             current_file: item.name.clone(),
             current_folder: rel_dir.clone(),
             stage: "Verifying".to_string(),
@@ -856,6 +872,10 @@ pub enum WorkerCommand {
         preferred_device_id: Option<String>,
         config: AppConfig,
     },
+    /// Instantly recalculates sorting plan and filter counts from cached scan items (no USB rescan!)
+    RecomputePlan {
+        config: AppConfig,
+    },
     StartTransfer {
         device: DeviceInfo,
         items: Vec<DeviceItem>,
@@ -869,7 +889,7 @@ pub enum WorkerCommand {
 }
 
 pub enum WorkerEvent {
-    Scanning,
+    Scanning(ScanProgress),
     ScanComplete(ScanResult),
     ScanError(String),
     Progress(TransferProgress),
@@ -933,6 +953,8 @@ impl WorkerHandle {
             let mut preferred_id: Option<String> = None;
             let mut last_device_ids: Vec<String> = Vec::new();
             let mut last_device_locked = false;
+            let mut cached_scan: Option<(Vec<DeviceInfo>, Option<DeviceInfo>, Vec<DeviceItem>)> =
+                None;
 
             let emit_stats = |m: &SyncManifest| {
                 emit(WorkerEvent::ManifestStats {
@@ -949,14 +971,25 @@ impl WorkerHandle {
                             preferred: &Option<String>,
                             cfg: &AppConfig,
                             manifest: &SyncManifest,
+                            cancel: &Arc<AtomicBool>,
                             last_ids: &mut Vec<String>,
-                            last_locked: &mut bool| {
-                emit(WorkerEvent::Scanning);
+                            last_locked: &mut bool,
+                            cache: &mut Option<(
+                                Vec<DeviceInfo>,
+                                Option<DeviceInfo>,
+                                Vec<DeviceItem>,
+                            )>| {
+                cancel.store(false, Ordering::Relaxed);
+                emit(WorkerEvent::Scanning(ScanProgress {
+                    stage: "Looking for connected iPhone...".to_string(),
+                    ..ScanProgress::default()
+                }));
                 match backend.list_devices() {
                     Ok(devices) => {
                         *last_ids = devices.iter().map(|d| d.id.clone()).collect();
                         if devices.is_empty() {
                             *last_locked = false;
+                            *cache = Some((Vec::new(), None, Vec::new()));
                             let empty = build_scan_result(Vec::new(), None, Vec::new(), cfg, manifest);
                             emit(WorkerEvent::ScanComplete(empty));
                             return;
@@ -967,9 +1000,25 @@ impl WorkerHandle {
                             .unwrap_or(&devices[0])
                             .clone();
 
-                        match backend.scan_device(&chosen.id) {
+                        let mut progress_cb = |p: ScanProgress| {
+                            emit(WorkerEvent::Scanning(p));
+                        };
+                        match backend.scan_device(&chosen.id, cancel, &mut progress_cb) {
                             Ok((refreshed_dev, items)) => {
                                 *last_locked = refreshed_dev.state == DeviceState::LockedOrUntrusted;
+                                emit(WorkerEvent::Scanning(ScanProgress {
+                                    stage: "Building chronological sort plan...".to_string(),
+                                    current_folder: String::new(),
+                                    folders_scanned: 1,
+                                    folders_total: 1,
+                                    items_found: items.len(),
+                                    bytes_found: items.iter().map(|i| i.size).sum(),
+                                }));
+                                *cache = Some((
+                                    devices.clone(),
+                                    Some(refreshed_dev.clone()),
+                                    items.clone(),
+                                ));
                                 let scan = build_scan_result(
                                     devices,
                                     Some(refreshed_dev),
@@ -980,7 +1029,9 @@ impl WorkerHandle {
                                 emit(WorkerEvent::ScanComplete(scan));
                             }
                             Err(e) => {
-                                *last_locked = true;
+                                if !cancel.load(Ordering::Relaxed) {
+                                    *last_locked = true;
+                                }
                                 emit(WorkerEvent::ScanError(e));
                             }
                         }
@@ -995,74 +1046,148 @@ impl WorkerHandle {
                 &preferred_id,
                 &active_config,
                 &manifest,
+                &worker_cancel,
                 &mut last_device_ids,
                 &mut last_device_locked,
+                &mut cached_scan,
             );
 
+            let mut pending_cmd: Option<WorkerCommand> = None;
+
             loop {
-                match cmd_rx.recv_timeout(Duration::from_secs(2)) {
-                    Ok(WorkerCommand::ScanNow {
-                        preferred_device_id,
-                        config,
-                    }) => {
-                        preferred_id = preferred_device_id;
-                        active_config = config;
-                        manifest = SyncManifest::load(&data_dir);
-                        emit_stats(&manifest);
-                        run_scan(
-                            &mut backend,
-                            &preferred_id,
-                            &active_config,
-                            &manifest,
-                            &mut last_device_ids,
-                            &mut last_device_locked,
-                        );
+                let next_cmd = if let Some(c) = pending_cmd.take() {
+                    Ok(c)
+                } else {
+                    cmd_rx.recv_timeout(Duration::from_secs(2))
+                };
+
+                match next_cmd {
+                    Ok(mut cmd) => {
+                        // Drain & coalesce consecutive ScanNow / RecomputePlan commands without dropping others
+                        while let Ok(next) = cmd_rx.try_recv() {
+                            match (&cmd, &next) {
+                                (WorkerCommand::RecomputePlan { .. }, WorkerCommand::RecomputePlan { .. })
+                                | (WorkerCommand::ScanNow { .. }, WorkerCommand::ScanNow { .. })
+                                | (WorkerCommand::RecomputePlan { .. }, WorkerCommand::ScanNow { .. }) => {
+                                    cmd = next;
+                                }
+                                (_, WorkerCommand::Shutdown) => {
+                                    cmd = WorkerCommand::Shutdown;
+                                    break;
+                                }
+                                _ => {
+                                    pending_cmd = Some(next);
+                                    break;
+                                }
+                            }
+                        }
+
+                        match cmd {
+                            WorkerCommand::ScanNow {
+                                preferred_device_id,
+                                config,
+                            } => {
+                                preferred_id = preferred_device_id;
+                                active_config = config;
+                                manifest = SyncManifest::load(&data_dir);
+                                emit_stats(&manifest);
+                                run_scan(
+                                    &mut backend,
+                                    &preferred_id,
+                                    &active_config,
+                                    &manifest,
+                                    &worker_cancel,
+                                    &mut last_device_ids,
+                                    &mut last_device_locked,
+                                    &mut cached_scan,
+                                );
+                            }
+                            WorkerCommand::RecomputePlan { config } => {
+                                active_config = config;
+                                if let Some((devs, dev, items)) = &cached_scan {
+                                    let scan = build_scan_result(
+                                        devs.clone(),
+                                        dev.clone(),
+                                        items.clone(),
+                                        &active_config,
+                                        &manifest,
+                                    );
+                                    emit(WorkerEvent::ScanComplete(scan));
+                                } else {
+                                    run_scan(
+                                        &mut backend,
+                                        &preferred_id,
+                                        &active_config,
+                                        &manifest,
+                                        &worker_cancel,
+                                        &mut last_device_ids,
+                                        &mut last_device_locked,
+                                        &mut cached_scan,
+                                    );
+                                }
+                            }
+                            WorkerCommand::StartTransfer {
+                                device,
+                                items,
+                                config,
+                            } => {
+                                active_config = config.clone();
+                                worker_cancel.store(false, Ordering::Relaxed);
+                                let summary = execute_transfer(
+                                    backend.as_mut(),
+                                    &device,
+                                    &items,
+                                    &config,
+                                    &mut manifest,
+                                    &worker_cancel,
+                                    |p| emit(WorkerEvent::Progress(p)),
+                                );
+                                emit_stats(&manifest);
+                                emit(WorkerEvent::TransferFinished(summary));
+                                run_scan(
+                                    &mut backend,
+                                    &Some(device.id),
+                                    &active_config,
+                                    &manifest,
+                                    &worker_cancel,
+                                    &mut last_device_ids,
+                                    &mut last_device_locked,
+                                    &mut cached_scan,
+                                );
+                            }
+                            WorkerCommand::ResetManifest { config } => {
+                                active_config = config;
+                                let _ = manifest.reset_sync_memory();
+                                emit_stats(&manifest);
+                                if let Some((devs, dev, items)) = &cached_scan {
+                                    let scan = build_scan_result(
+                                        devs.clone(),
+                                        dev.clone(),
+                                        items.clone(),
+                                        &active_config,
+                                        &manifest,
+                                    );
+                                    emit(WorkerEvent::ScanComplete(scan));
+                                } else {
+                                    run_scan(
+                                        &mut backend,
+                                        &preferred_id,
+                                        &active_config,
+                                        &manifest,
+                                        &worker_cancel,
+                                        &mut last_device_ids,
+                                        &mut last_device_locked,
+                                        &mut cached_scan,
+                                    );
+                                }
+                            }
+                            WorkerCommand::ReloadManifest => {
+                                manifest = SyncManifest::load(&data_dir);
+                                emit_stats(&manifest);
+                            }
+                            WorkerCommand::Shutdown => break,
+                        }
                     }
-                    Ok(WorkerCommand::StartTransfer {
-                        device,
-                        items,
-                        config,
-                    }) => {
-                        active_config = config.clone();
-                        worker_cancel.store(false, Ordering::Relaxed);
-                        let summary = execute_transfer(
-                            backend.as_mut(),
-                            &device,
-                            &items,
-                            &config,
-                            &mut manifest,
-                            &worker_cancel,
-                            |p| emit(WorkerEvent::Progress(p)),
-                        );
-                        emit_stats(&manifest);
-                        emit(WorkerEvent::TransferFinished(summary));
-                        run_scan(
-                            &mut backend,
-                            &Some(device.id),
-                            &active_config,
-                            &manifest,
-                            &mut last_device_ids,
-                            &mut last_device_locked,
-                        );
-                    }
-                    Ok(WorkerCommand::ResetManifest { config }) => {
-                        active_config = config;
-                        let _ = manifest.reset_sync_memory();
-                        emit_stats(&manifest);
-                        run_scan(
-                            &mut backend,
-                            &preferred_id,
-                            &active_config,
-                            &manifest,
-                            &mut last_device_ids,
-                            &mut last_device_locked,
-                        );
-                    }
-                    Ok(WorkerCommand::ReloadManifest) => {
-                        manifest = SyncManifest::load(&data_dir);
-                        emit_stats(&manifest);
-                    }
-                    Ok(WorkerCommand::Shutdown) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Ok(devices) = backend.list_devices() {
@@ -1073,8 +1198,10 @@ impl WorkerHandle {
                                     &preferred_id,
                                     &active_config,
                                     &manifest,
+                                    &worker_cancel,
                                     &mut last_device_ids,
                                     &mut last_device_locked,
+                                    &mut cached_scan,
                                 );
                             }
                         }

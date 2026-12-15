@@ -2,7 +2,7 @@ pub mod mock;
 #[cfg(windows)]
 pub mod wpd;
 
-use crate::model::{DeviceInfo, DeviceItem};
+use crate::model::{DeviceInfo, DeviceItem, ScanProgress};
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
 
@@ -11,9 +11,15 @@ pub trait DeviceBackend {
     /// Lists all currently connected portable devices (prioritizing Apple iPhones).
     fn list_devices(&mut self) -> Result<Vec<DeviceInfo>, String>;
 
-    /// Opens a device by ID and recursively scans all files (photos, videos, sidecars, other files).
+    /// Opens a device by ID and recursively scans all files (photos, videos, sidecars, other files),
+    /// reporting live scan progress and respecting `cancel`.
     /// Also returns refreshed DeviceInfo (storage capacity/free space and lock status).
-    fn scan_device(&mut self, device_id: &str) -> Result<(DeviceInfo, Vec<DeviceItem>), String>;
+    fn scan_device(
+        &mut self,
+        device_id: &str,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(ScanProgress),
+    ) -> Result<(DeviceInfo, Vec<DeviceItem>), String>;
 
     /// Streams one object from the device directly into `writer`, calling `on_chunk(bytes_just_read)`
     /// and checking `cancel` between chunks. Returns total bytes written.
