@@ -67,7 +67,7 @@ pub fn parse_numbered_month_folder(name: &str) -> Option<(i32, i32, u32)> {
     Some((seq, year, month))
 }
 
-/// Index of an archive root (e.g. `D:\My Iphone Archive\Personal`) containing `Photos`, `Videos`, `Files`.
+/// Index of an archive root (e.g. `D:\iPhone Archive`) containing `Photos`, `Videos`, `Files`.
 /// Discovers existing numbered folders (including user-tagged ones like `11_November, 2024 (DONE)`)
 /// and infers the exact numbering anchor so new folders seamlessly continue the sequence.
 #[derive(Debug, Clone)]

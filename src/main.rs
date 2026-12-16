@@ -387,7 +387,7 @@ fn run_cleanup_verified_old(data_dir: &std::path::Path) {
         let cutoff = Utc::now() - chrono::Duration::days(90);
 
         let old_items: Vec<_> = items.into_iter().filter(|i| i.created_at <= cutoff).collect();
-        println!("Found {} pre-Sept 15 items still on iPhone.", old_items.len());
+        println!("Found {} items older than 90 days still on iPhone.", old_items.len());
 
         // Verify ALL of them are 100% SHA-256 intact on PC first
         let mut verified_on_pc = Vec::new();
@@ -450,6 +450,6 @@ fn run_cleanup_verified_old(data_dir: &std::path::Path) {
         }
         let (_, final_items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("final rescan");
         let remaining_old = final_items.iter().filter(|i| i.created_at <= cutoff).count();
-        println!("Cleanup done: delete_ok={ok_cnt}, delete_err={err_cnt}, remaining_pre_sept15={remaining_old}");
+        println!("Cleanup done: delete_ok={ok_cnt}, delete_err={err_cnt}, remaining_older_90d={remaining_old}");
     }
 }

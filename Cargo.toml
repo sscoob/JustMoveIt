@@ -2,8 +2,13 @@
 name = "justmoveit"
 version = "1.2.0"
 edition = "2021"
-description = "Lightweight Windows 11 app for one-click iPhone photo, video, and file backup and storage cleanup"
-authors = ["scoob"]
+description = "Lightweight Windows 11 app for one-click iPhone photo, video, and file backup, chronological sorting, and storage cleanup"
+authors = ["sscoob"]
+license = "MIT"
+repository = "https://github.com/sscoob/JustMoveIt"
+readme = "README.md"
+keywords = ["iphone", "windows", "backup", "wpd", "rust"]
+categories = ["multimedia", "filesystem"]
 
 [[bin]]
 name = "JustMoveIt"
