@@ -315,6 +315,19 @@ fn handle_client(
                 }
             };
 
+            // Refuse uploads that would fill the destination drive (keep 256 MB headroom)
+            if let Some(free) = crate::system::free_disk_space_bytes(dest_dir) {
+                if content_len.saturating_add(256 * 1024 * 1024) > free {
+                    send_response(
+                        &mut write_stream,
+                        507,
+                        "application/json",
+                        br#"{"ok":false,"error":"Not enough free space on the PC drive"}"#,
+                    );
+                    return Ok(());
+                }
+            }
+
             let raw_name = headers
                 .get("x-filename")
                 .map(|v| percent_decode(v))
@@ -393,8 +406,17 @@ fn handle_client(
                 return Ok(());
             }
 
-            let _ = out.flush();
-            let _ = out.sync_all();
+            if out.flush().and_then(|_| out.sync_all()).is_err() {
+                drop(out);
+                let _ = fs::remove_file(&part_path);
+                send_response(
+                    &mut write_stream,
+                    500,
+                    "application/json",
+                    br#"{"ok":false,"error":"Failed flushing file to disk"}"#,
+                );
+                return Ok(());
+            }
             drop(out);
             let _sha = hex::encode(hasher.finalize());
 
@@ -533,6 +555,7 @@ fn send_response(stream: &mut TcpStream, status: u16, content_type: &str, body: 
         404 => "Not Found",
         411 => "Length Required",
         431 => "Request Header Fields Too Large",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let head = format!(

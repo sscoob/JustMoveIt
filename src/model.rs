@@ -161,11 +161,17 @@ impl CustomFilter {
         match self.date_mode {
             CustomDateMode::AnyDate => true,
             CustomDateMode::OlderThanDays => {
-                created_at <= now_utc - Duration::days(self.older_than_days as i64)
+                // Clamp: chrono panics on huge day counts; ~1000 years already matches everything.
+                let days = (self.older_than_days as i64).min(365_000);
+                match now_utc.checked_sub_signed(Duration::days(days)) {
+                    Some(cutoff) => created_at <= cutoff,
+                    None => true,
+                }
             }
             CustomDateMode::BeforeDate => {
+                // Invalid date must match NOTHING (never everything): Move mode deletes what matches.
                 let Some(cutoff) = Self::parse_date(&self.before_date) else {
-                    return true;
+                    return false;
                 };
                 created_at.with_timezone(&Local).date_naive() < cutoff
             }
@@ -174,7 +180,7 @@ impl CustomFilter {
                     Self::parse_date(&self.from_date),
                     Self::parse_date(&self.to_date),
                 ) else {
-                    return true;
+                    return false;
                 };
                 let d = created_at.with_timezone(&Local).date_naive();
                 d >= from && d <= to
@@ -488,6 +494,24 @@ mod tests {
         assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
         assert_eq!(sanitize_filename("   "), "unnamed_file");
         assert_eq!(sanitize_filename("hello.jpg... "), "hello.jpg");
+    }
+
+    #[test]
+    fn invalid_custom_dates_match_nothing_and_huge_days_never_panic() {
+        let now = Utc::now();
+        let old = now - Duration::days(400);
+        let mut cf = CustomFilter {
+            date_mode: CustomDateMode::BeforeDate,
+            before_date: "2026-02-30".into(),
+            ..CustomFilter::default()
+        };
+        assert!(!cf.matches_date(old, now));
+        cf.date_mode = CustomDateMode::DateRange;
+        cf.from_date = "garbage".into();
+        assert!(!cf.matches_date(old, now));
+        cf.date_mode = CustomDateMode::OlderThanDays;
+        cf.older_than_days = u32::MAX;
+        assert!(!cf.matches_date(old, now));
     }
 
     #[test]

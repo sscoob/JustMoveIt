@@ -9,6 +9,22 @@ use std::path::PathBuf;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    // Release builds use the GUI subsystem, so stdout goes nowhere. Re-attach to the
+    // launching terminal for CLI flags so `--version`, `--diagnose`, etc. actually print.
+    #[cfg(windows)]
+    if args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--version" | "-v" | "--diagnose" | "--sync-now" | "--install" | "--uninstall"
+        )
+    }) {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
+
     let mut data_dir = default_data_dir();
     let mut mock_device_dir: Option<PathBuf> = None;
     let mut initial_pc_source: Option<PathBuf> = None;
@@ -28,10 +44,6 @@ fn main() {
             }
             "--sync-now" => {
                 run_cli_sync(&data_dir);
-                return;
-            }
-            "--cleanup-verified-old" => {
-                run_cleanup_verified_old(&data_dir);
                 return;
             }
             "--install" => match install::install_current_exe() {
@@ -165,7 +177,6 @@ fn run_diagnose(data_dir: &std::path::Path) {
         let now = Utc::now();
         let cutoff = now - chrono::Duration::days(90);
         let mut by_month: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new(); // (total, in_manifest, older_than_90d)
-        let mut folder_mismatch_samples = Vec::new();
         let mut older_unmatched_samples = Vec::new();
         let mut older_del_true = 0usize;
         let mut older_del_false = 0usize;
@@ -216,23 +227,6 @@ fn run_diagnose(data_dir: &std::path::Path) {
                         ));
                     }
                 }
-            } else {
-                // Check if DCIM folder name looks like an older month (e.g. 202504__) while date is newer!
-                let folder_tail = item.relative_folder.rsplit('/').next().unwrap_or("");
-                if folder_tail.len() >= 6 && folder_tail[..6].chars().all(|c| c.is_ascii_digit()) {
-                    let fy: i32 = folder_tail[..4].parse().unwrap_or(9999);
-                    let fm: u32 = folder_tail[4..6].parse().unwrap_or(12);
-                    if (fy, fm) < (2026, 9) && folder_mismatch_samples.len() < 20 {
-                        folder_mismatch_samples.push(format!(
-                            "  {} | folder={} | wpd_date={} | size={} | in_manifest={}",
-                            item.name,
-                            item.relative_folder,
-                            local_dt.format("%Y-%m-%d %H:%M"),
-                            item.size,
-                            in_m
-                        ));
-                    }
-                }
             }
         }
 
@@ -257,12 +251,6 @@ fn run_diagnose(data_dir: &std::path::Path) {
         if !older_unmatched_samples.is_empty() {
             println!("Sample older-than-90d NOT in manifest:");
             for s in &older_unmatched_samples {
-                println!("{s}");
-            }
-        }
-        if !folder_mismatch_samples.is_empty() {
-            println!("Sample DCIM folder < 2026-09 whose WPD date is NEWER than 90d:");
-            for s in &folder_mismatch_samples {
                 println!("{s}");
             }
         }
@@ -363,93 +351,5 @@ fn run_cli_sync(data_dir: &std::path::Path) {
         for iss in summary.issues.iter().take(10) {
             println!("  ISSUE: {iss}");
         }
-    }
-}
-
-fn run_cleanup_verified_old(data_dir: &std::path::Path) {
-    use chrono::Utc;
-    use justmoveit::config::AppConfig;
-    use justmoveit::device::DeviceBackend;
-    use justmoveit::engine::sha256_file;
-    use justmoveit::manifest::SyncManifest;
-    use justmoveit::model::format_bytes;
-
-    let _cfg = AppConfig::load(data_dir);
-    let manifest = SyncManifest::load(data_dir);
-
-    #[cfg(windows)]
-    {
-        let mut wpd = justmoveit::device::wpd::WpdBackend::new().expect("WPD init");
-        let devs = wpd.list_devices().expect("list_devices");
-        let dev = devs.first().expect("no iPhone");
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let (_, items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("scan");
-        let cutoff = Utc::now() - chrono::Duration::days(90);
-
-        let old_items: Vec<_> = items.into_iter().filter(|i| i.created_at <= cutoff).collect();
-        println!("Found {} items older than 90 days still on iPhone.", old_items.len());
-
-        // Verify ALL of them are 100% SHA-256 intact on PC first
-        let mut verified_on_pc = Vec::new();
-        let mut missing_on_pc = Vec::new();
-        for item in &old_items {
-            if let Some(ent) = manifest.find_existing(item) {
-                let p = std::path::Path::new(&ent.dest_path);
-                if p.exists() {
-                    if let Ok((sz, sha)) = sha256_file(p) {
-                        if sz == ent.size && sha == ent.sha256 {
-                            verified_on_pc.push(item.clone());
-                            continue;
-                        }
-                    }
-                }
-            }
-            missing_on_pc.push(item.clone());
-        }
-        println!(
-            "PC SSD SHA-256 check: {} verified intact, {} missing/unverified.",
-            verified_on_pc.len(),
-            missing_on_pc.len()
-        );
-
-        // Sort so ORIGINAL media (non-.AAE, non-IMG_E*/HFNAE*/WSGNE*) are deleted FIRST!
-        let mut ordered = verified_on_pc.clone();
-        ordered.sort_by_key(|i| {
-            let upper = i.name.to_ascii_uppercase();
-            if upper.ends_with(".AAE") {
-                2
-            } else if upper.contains("_E") || upper.starts_with("HFNAE") || upper.starts_with("WSGNE") {
-                1
-            } else {
-                0
-            }
-        });
-
-        // Probe on the first 3 items (1 original + its edit + its AAE) first to verify whether iOS actually removes it!
-        if let Some(first) = ordered.first() {
-            println!("Testing delete on original first: {} (id={}, size={})", first.name, first.object_id, format_bytes(first.size));
-            let res = wpd.delete_item(&dev.id, &first.object_id);
-            println!("  Delete result: {:?}", res);
-            let (_, after_items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("rescan");
-            let still_there = after_items.iter().any(|x| x.name == first.name && x.size == first.size);
-            println!("  Still on iPhone after rescan? {}", still_there);
-            if still_there {
-                println!("iOS PTP silently ignored DeleteObject for this edited asset even though it returned Ok(()).");
-                return;
-            }
-        }
-
-        // If original-first actually worked, delete the rest!
-        let mut ok_cnt = 1usize;
-        let mut err_cnt = 0usize;
-        for item in ordered.iter().skip(1) {
-            match wpd.delete_item(&dev.id, &item.object_id) {
-                Ok(()) => ok_cnt += 1,
-                Err(_) => err_cnt += 1,
-            }
-        }
-        let (_, final_items) = wpd.scan_device(&dev.id, &cancel, &mut |_| {}).expect("final rescan");
-        let remaining_old = final_items.iter().filter(|i| i.created_at <= cutoff).count();
-        println!("Cleanup done: delete_ok={ok_cnt}, delete_err={err_cnt}, remaining_older_90d={remaining_old}");
     }
 }

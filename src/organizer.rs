@@ -380,7 +380,7 @@ pub fn execute_local_organize(
 
         let target_path = match resolve_unique_or_identical(&item.planned_dest, src_size, &src_sha) {
             Ok(DestResolution::WriteTo(dest)) => {
-                let part = parent.join(format!(".{}.{idx}.jmi-part", item.device_item.name));
+                let part = parent.join(format!(".{}.{idx}.jmi-part", crate::model::sanitize_filename(&item.device_item.name)));
                 if let Err(e) = copy_stream_cancellable(&item.source_path, &part, cancel) {
                     let _ = fs::remove_file(&part);
                     if cancel.load(Ordering::Relaxed) {

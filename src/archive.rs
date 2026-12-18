@@ -44,11 +44,12 @@ pub fn parse_numbered_month_folder(name: &str) -> Option<(i32, i32, u32)> {
     let rest_trim = rest.trim_start();
     let mut matched_month: Option<(u32, &str)> = None;
     for (idx, mname) in MONTH_NAMES.iter().enumerate() {
-        if rest_trim.len() >= mname.len()
-            && rest_trim[..mname.len()].eq_ignore_ascii_case(mname)
-        {
-            matched_month = Some(((idx + 1) as u32, &rest_trim[mname.len()..]));
-            break;
+        // `get` (not `[..]`) so non-ASCII folder names never panic on a char boundary.
+        if let (Some(head), Some(tail)) = (rest_trim.get(..mname.len()), rest_trim.get(mname.len()..)) {
+            if head.eq_ignore_ascii_case(mname) {
+                matched_month = Some(((idx + 1) as u32, tail));
+                break;
+            }
         }
     }
     let (month, after_month) = matched_month?;
@@ -112,7 +113,8 @@ impl ArchiveIndex {
 
         let anchor_offset = offset_counts
             .into_iter()
-            .max_by_key(|(_, count)| *count)
+            // Tie-break on offset so the anchor is deterministic (HashMap order is random).
+            .max_by_key(|(offset, count)| (*count, *offset))
             .map(|(offset, _)| offset)
             .unwrap_or(-(fallback_start_year * 12));
 
@@ -358,6 +360,10 @@ mod tests {
         );
         assert_eq!(parse_numbered_month_folder("36_December, 2026"), Some((36, 2026, 12)));
         assert_eq!(parse_numbered_month_folder("random folder"), None);
+        // Non-ASCII names must not panic on char-boundary slicing
+        assert_eq!(parse_numbered_month_folder("05_Ñoño"), None);
+        assert_eq!(parse_numbered_month_folder("01_日本の写真"), None);
+        assert_eq!(parse_numbered_month_folder("02_Mayé"), None);
     }
 
     #[test]
