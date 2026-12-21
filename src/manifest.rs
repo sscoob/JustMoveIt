@@ -2,8 +2,8 @@ use crate::model::{ActivityRecord, DeviceItem, TransferMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,17 +37,18 @@ pub struct SyncManifest {
     entries: Vec<ManifestEntry>,
     activities: Vec<ActivityRecord>,
     pub skipped_corrupt_lines: usize,
+    /// Persistent buffered append handle to avoid thousands of open/close + AV scan stalls per run.
+    manifest_writer: Option<BufWriter<File>>,
+    unflushed_writes: usize,
 }
 
 impl SyncManifest {
     pub fn load(data_dir: &Path) -> Self {
         let manifest_path = data_dir.join("manifest.jsonl");
         let activity_path = data_dir.join("activity.jsonl");
-        let mut store = Self {
-            manifest_path: manifest_path.clone(),
-            activity_path: activity_path.clone(),
-            ..Self::default()
-        };
+        let mut store = Self::default();
+        store.manifest_path = manifest_path.clone();
+        store.activity_path = activity_path.clone();
 
         if let Ok(file) = fs::File::open(&manifest_path) {
             let reader = BufReader::new(file);
@@ -135,22 +136,49 @@ impl SyncManifest {
     }
 
     pub fn record_synced(&mut self, entry: ManifestEntry) -> Result<(), String> {
-        if let Some(parent) = self.manifest_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create manifest directory: {e}"))?;
+        if self.manifest_writer.is_none() {
+            if let Some(parent) = self.manifest_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create manifest directory: {e}"))?;
+            }
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.manifest_path)
+                .map_err(|e| format!("Failed to open manifest: {e}"))?;
+            self.manifest_writer = Some(BufWriter::with_capacity(64 * 1024, f));
         }
         let line = serde_json::to_string(&entry)
             .map_err(|e| format!("Failed to encode manifest record: {e}"))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.manifest_path)
-            .map_err(|e| format!("Failed to open manifest: {e}"))?;
-        writeln!(f, "{line}").map_err(|e| format!("Failed to write manifest: {e}"))?;
-        f.flush()
-            .map_err(|e| format!("Failed to flush manifest: {e}"))?;
+        if let Some(w) = &mut self.manifest_writer {
+            writeln!(w, "{line}").map_err(|e| format!("Failed to write manifest: {e}"))?;
+            self.unflushed_writes += 1;
+            if self.unflushed_writes >= 16 {
+                w.flush()
+                    .map_err(|e| format!("Failed to flush manifest: {e}"))?;
+                self.unflushed_writes = 0;
+            }
+        }
         self.index_entry(entry);
         Ok(())
+    }
+
+    /// Flushes any buffered manifest writes to disk (called before delete batches and at transfer end).
+    pub fn flush(&mut self) -> Result<(), String> {
+        if let Some(w) = &mut self.manifest_writer {
+            w.flush()
+                .map_err(|e| format!("Failed to flush manifest: {e}"))?;
+            self.unflushed_writes = 0;
+        }
+        Ok(())
+    }
+
+    /// Flushes and closes the persistent manifest file handle.
+    pub fn close_writer(&mut self) {
+        if let Some(mut w) = self.manifest_writer.take() {
+            let _ = w.flush();
+        }
+        self.unflushed_writes = 0;
     }
 
     pub fn record_activity(&mut self, record: ActivityRecord) -> Result<(), String> {
@@ -173,6 +201,7 @@ impl SyncManifest {
     }
 
     pub fn reset_sync_memory(&mut self) -> Result<(), String> {
+        self.close_writer();
         if self.manifest_path.exists() {
             fs::remove_file(&self.manifest_path)
                 .map_err(|e| format!("Failed to reset sync memory: {e}"))?;
@@ -197,6 +226,12 @@ impl SyncManifest {
 
     pub fn total_lifetime_freed_bytes(&self) -> u64 {
         self.activities.iter().map(|a| a.bytes_freed).sum()
+    }
+}
+
+impl Drop for SyncManifest {
+    fn drop(&mut self) {
+        self.close_writer();
     }
 }
 

@@ -10,9 +10,9 @@ use crate::model::{
 use crate::system::{free_disk_space_bytes, play_done_chime, KeepAwakeGuard};
 use chrono::{DateTime, Datelike, Local, Utc};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, FileTimes};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,6 +21,68 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024; // 256 MB safety headroom
+const IO_BUF_SIZE: usize = 1024 * 1024; // 1 MB buffered I/O & SHA-256 readback buffer
+const DELETE_BATCH_SIZE: usize = 48; // Batch iOS PTP deletes to avoid per-item SQLite thrash
+const REOPEN_EVERY_DELETES: usize = 400; // Refresh WPD/PTP session to prevent long-run iOS throttling
+
+/// 5-second sliding window throughput meter so displayed MB/s & ETA reflect true live speed
+/// rather than a decaying cumulative average from second 0.
+pub struct SpeedMeter {
+    started_at: Instant,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl SpeedMeter {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        let mut samples = VecDeque::with_capacity(64);
+        samples.push_back((now, 0));
+        Self {
+            started_at: now,
+            samples,
+        }
+    }
+
+    pub fn record(&mut self, total_bytes: u64) -> f64 {
+        let now = Instant::now();
+        let should_push = self
+            .samples
+            .back()
+            .map(|(t, b)| {
+                total_bytes != *b && now.duration_since(*t) >= Duration::from_millis(80)
+            })
+            .unwrap_or(true);
+        if should_push {
+            self.samples.push_back((now, total_bytes));
+        }
+
+        let window = Duration::from_secs(5);
+        while self.samples.len() > 2 {
+            if let Some((front_t, _)) = self.samples.front() {
+                if now.duration_since(*front_t) > window {
+                    self.samples.pop_front();
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if let Some((old_t, old_b)) = self.samples.front() {
+            let dt = now.duration_since(*old_t).as_secs_f64();
+            if dt >= 0.25 && total_bytes >= *old_b {
+                return (total_bytes - *old_b) as f64 / dt;
+            }
+        }
+        let elapsed = now.duration_since(self.started_at).as_secs_f64().max(0.05);
+        total_bytes as f64 / elapsed
+    }
+}
+
+impl Default for SpeedMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Hashing writer wrapper that computes SHA-256 on the fly while writing to disk.
 struct HashingWriter<W: Write> {
@@ -56,14 +118,18 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
+    let mut buf = vec![0u8; IO_BUF_SIZE];
+    sha256_file_with_buf(path, &mut buf)
+}
+
+pub fn sha256_file_with_buf(path: &Path, buf: &mut [u8]) -> Result<(u64, String), String> {
     let mut f = File::open(path)
         .map_err(|e| format!("Verification failed opening {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
         let n = f
-            .read(&mut buf)
+            .read(buf)
             .map_err(|e| format!("Verification failed reading {}: {e}", path.display()))?;
         if n == 0 {
             break;
@@ -405,6 +471,34 @@ pub fn build_scan_result(
     res
 }
 
+struct StagedItemJob {
+    item: DeviceItem,
+    part_path: PathBuf,
+    eff_cat: &'static str,
+    initial_date: DateTime<Utc>,
+    written_bytes: u64,
+    expected_sha: String,
+}
+
+struct VerifiedItemOutcome {
+    item: DeviceItem,
+    written_bytes: u64,
+    expected_sha: String,
+    final_path: Option<PathBuf>,
+    copied_new: bool,
+    skipped_identical: bool,
+    created_folder: Option<PathBuf>,
+    verified_ok: bool,
+    issue: Option<String>,
+}
+
+struct PendingDelete {
+    item: DeviceItem,
+    written_bytes: u64,
+    expected_sha: String,
+    dest_path: String,
+}
+
 pub fn execute_transfer(
     backend: &mut dyn DeviceBackend,
     device: &DeviceInfo,
@@ -416,7 +510,7 @@ pub fn execute_transfer(
 ) -> TransferSummary {
     let total_items = items.len();
     let total_bytes: u64 = items.iter().map(|i| i.size).sum();
-    let start_time = Instant::now();
+    let mut speed_meter = SpeedMeter::new();
 
     let _awake = if cfg.keep_awake {
         Some(KeepAwakeGuard::acquire())
@@ -474,10 +568,312 @@ pub fn execute_transfer(
     let staging_dir = cfg.destination_dir.join(".jmi-staging");
     let _ = fs::create_dir_all(&staging_dir);
 
+    // Dedicated background verifier thread: extracts EXIF/MP4 date, atomically moves into sorted folder,
+    // and runs full disk readback SHA-256 verification CONCURRENTLY while USB reads the next file!
+    let (verify_tx, verify_rx) = mpsc::sync_channel::<StagedItemJob>(6);
+    let (done_tx, done_rx) = mpsc::channel::<VerifiedItemOutcome>();
+    let verifier_dest_dir = cfg.destination_dir.clone();
+    let verifier_layout = cfg.folder_layout;
+    let verifier_archive = archive_index.clone();
+    let verifier_handle = thread::spawn(move || {
+        let mut read_buf = vec![0u8; IO_BUF_SIZE];
+        while let Ok(job) = verify_rx.recv() {
+            let true_date = if job.item.kind == MediaKind::Sidecar {
+                job.initial_date
+            } else {
+                extract_media_date(&job.part_path, job.initial_date)
+            };
+
+            let (desired_path, _, _) = resolve_item_destination(
+                &verifier_dest_dir,
+                &job.item,
+                job.eff_cat,
+                true_date,
+                verifier_layout,
+                &verifier_archive,
+            );
+
+            let mut created_folder = None;
+            if let Some(parent) = desired_path.parent() {
+                let existed = parent.exists();
+                if let Err(e) = fs::create_dir_all(parent) {
+                    let _ = fs::remove_file(&job.part_path);
+                    let _ = done_tx.send(VerifiedItemOutcome {
+                        item: job.item.clone(),
+                        written_bytes: job.written_bytes,
+                        expected_sha: job.expected_sha,
+                        final_path: None,
+                        copied_new: false,
+                        skipped_identical: false,
+                        created_folder: None,
+                        verified_ok: false,
+                        issue: Some(format!("{}: failed to create folder ({e})", job.item.name)),
+                    });
+                    continue;
+                }
+                if !existed {
+                    created_folder = Some(parent.to_path_buf());
+                }
+            }
+
+            let mut copied_new = false;
+            let mut skipped_identical = false;
+            let final_path = match resolve_unique_or_identical(
+                &desired_path,
+                job.written_bytes,
+                &job.expected_sha,
+            ) {
+                Ok(DestResolution::WriteTo(target)) => {
+                    if let Err(e) = fs::rename(&job.part_path, &target) {
+                        let _ = fs::remove_file(&job.part_path);
+                        let _ = done_tx.send(VerifiedItemOutcome {
+                            item: job.item.clone(),
+                            written_bytes: job.written_bytes,
+                            expected_sha: job.expected_sha,
+                            final_path: None,
+                            copied_new: false,
+                            skipped_identical: false,
+                            created_folder,
+                            verified_ok: false,
+                            issue: Some(format!(
+                                "{}: failed saving to final path ({e})",
+                                job.item.name
+                            )),
+                        });
+                        continue;
+                    }
+                    let secs = true_date.timestamp().max(0) as u64;
+                    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&target) {
+                            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+                        }
+                    }
+                    copied_new = true;
+                    target
+                }
+                Ok(DestResolution::AlreadyIdentical(existing_path)) => {
+                    let _ = fs::remove_file(&job.part_path);
+                    skipped_identical = true;
+                    existing_path
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&job.part_path);
+                    let _ = done_tx.send(VerifiedItemOutcome {
+                        item: job.item.clone(),
+                        written_bytes: job.written_bytes,
+                        expected_sha: job.expected_sha,
+                        final_path: None,
+                        copied_new: false,
+                        skipped_identical: false,
+                        created_folder,
+                        verified_ok: false,
+                        issue: Some(format!("{}: {e}", job.item.name)),
+                    });
+                    continue;
+                }
+            };
+
+            let (verified_ok, issue) = match sha256_file_with_buf(&final_path, &mut read_buf) {
+                Ok((disk_size, disk_sha))
+                    if disk_size == job.written_bytes && disk_sha == job.expected_sha =>
+                {
+                    (true, None)
+                }
+                Ok((disk_size, _)) => (
+                    false,
+                    Some(format!(
+                        "{}: disk verification mismatch (size {disk_size} vs {}); original kept safely on iPhone",
+                        job.item.name, job.written_bytes
+                    )),
+                ),
+                Err(e) => (
+                    false,
+                    Some(format!(
+                        "{}: disk verification failed ({e}); original kept safely on iPhone",
+                        job.item.name
+                    )),
+                ),
+            };
+
+            let _ = done_tx.send(VerifiedItemOutcome {
+                item: job.item,
+                written_bytes: job.written_bytes,
+                expected_sha: job.expected_sha,
+                final_path: Some(final_path),
+                copied_new,
+                skipped_identical,
+                created_folder,
+                verified_ok,
+                issue,
+            });
+        }
+    });
+
+    let mut pending_deletes: Vec<PendingDelete> = Vec::with_capacity(DELETE_BATCH_SIZE);
+    let mut deletes_since_reopen: usize = 0;
+    let mut fast_verify_buf = vec![0u8; IO_BUF_SIZE];
+
+    let apply_verified_outcome = |out: VerifiedItemOutcome,
+                                  summary: &mut TransferSummary,
+                                  created_dirs: &mut HashSet<PathBuf>,
+                                  manifest: &mut SyncManifest,
+                                  pending_deletes: &mut Vec<PendingDelete>,
+                                  device_id: &str,
+                                  mode: TransferMode| {
+        if let Some(dir) = out.created_folder {
+            if created_dirs.insert(dir) {
+                summary.folders_created += 1;
+            }
+        }
+        if out.copied_new {
+            summary.copied_count += 1;
+            summary.bytes_copied = summary.bytes_copied.saturating_add(out.written_bytes);
+        }
+        if out.skipped_identical {
+            summary.skipped_count += 1;
+        }
+        if !out.verified_ok {
+            summary.failed_count += 1;
+            if let Some(iss) = out.issue {
+                summary.issues.push(iss);
+            }
+            return;
+        }
+        summary.verified_count += 1;
+
+        let dest_str = out
+            .final_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // Always record verified backup immediately (deleted_from_device=false until batch delete succeeds)
+        let _ = manifest.record_synced(ManifestEntry {
+            device_id: device_id.to_string(),
+            persistent_id: out.item.persistent_id.clone(),
+            name: out.item.name.clone(),
+            size: out.written_bytes,
+            created_ts: out.item.created_at.timestamp(),
+            sha256: out.expected_sha.clone(),
+            dest_path: dest_str.clone(),
+            deleted_from_device: false,
+            synced_at: Utc::now(),
+        });
+
+        if mode == TransferMode::MoveAndFreeSpace {
+            pending_deletes.push(PendingDelete {
+                item: out.item,
+                written_bytes: out.written_bytes,
+                expected_sha: out.expected_sha,
+                dest_path: dest_str,
+            });
+        }
+    };
+
+    let flush_delete_batch = |backend: &mut dyn DeviceBackend,
+                              device_id: &str,
+                              pending: &mut Vec<PendingDelete>,
+                              summary: &mut TransferSummary,
+                              manifest: &mut SyncManifest,
+                              deletes_since_reopen: &mut usize,
+                              has_more_items: bool| {
+        if pending.is_empty() {
+            return;
+        }
+        // Flush manifest to disk BEFORE deleting anything from iPhone
+        let _ = manifest.flush();
+
+        let ids: Vec<String> = pending.iter().map(|p| p.item.object_id.clone()).collect();
+        let results = backend.delete_items_batch(device_id, &ids);
+
+        for (pd, res) in pending.drain(..).zip(results) {
+            let final_res = match res {
+                Ok(()) => Ok(()),
+                Err(err) if err.to_ascii_lowercase().contains("busy") => {
+                    thread::sleep(Duration::from_millis(200));
+                    backend.delete_item(device_id, &pd.item.object_id)
+                }
+                Err(err) => Err(err),
+            };
+            match final_res {
+                Ok(()) => {
+                    summary.deleted_count += 1;
+                    summary.bytes_freed = summary.bytes_freed.saturating_add(pd.written_bytes);
+                    *deletes_since_reopen += 1;
+                    let _ = manifest.record_synced(ManifestEntry {
+                        device_id: device_id.to_string(),
+                        persistent_id: pd.item.persistent_id,
+                        name: pd.item.name,
+                        size: pd.written_bytes,
+                        created_ts: pd.item.created_at.timestamp(),
+                        sha256: pd.expected_sha,
+                        dest_path: pd.dest_path,
+                        deleted_from_device: true,
+                        synced_at: Utc::now(),
+                    });
+                }
+                Err(e) => {
+                    summary.delete_failed_count += 1;
+                    summary.issues.push(format!(
+                        "{}: backed up safely, but could not remove from iPhone ({e})",
+                        pd.item.name
+                    ));
+                }
+            }
+        }
+        let _ = manifest.flush();
+
+        // Periodically refresh WPD/PTP session on long Move runs so iOS doesn't throttle USB throughput!
+        if has_more_items && *deletes_since_reopen >= REOPEN_EVERY_DELETES {
+            *deletes_since_reopen = 0;
+            let _ = backend.reopen_device(device_id);
+        }
+    };
+
     for (idx, item) in items.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
             break;
+        }
+
+        // Non-blocking drain of completed background verifications
+        while let Ok(out) = done_rx.try_recv() {
+            apply_verified_outcome(
+                out,
+                &mut summary,
+                &mut created_dirs,
+                manifest,
+                &mut pending_deletes,
+                &device.id,
+                cfg.mode,
+            );
+        }
+
+        // Flush batched deletes once we accumulate DELETE_BATCH_SIZE verified items
+        if pending_deletes.len() >= DELETE_BATCH_SIZE {
+            let spd = speed_meter.record(bytes_done_overall);
+            let safe_total = total_bytes.max(bytes_done_overall);
+            on_progress(TransferProgress {
+                current_index: idx + 1,
+                total_items,
+                bytes_done: bytes_done_overall,
+                total_bytes: safe_total,
+                current_file: format!("Batch freeing {} verified items", pending_deletes.len()),
+                current_folder: String::new(),
+                stage: "Freeing space".to_string(),
+                speed_bytes_per_sec: spd,
+                verified_count: summary.verified_count,
+                freed_bytes: summary.bytes_freed,
+            });
+            flush_delete_batch(
+                backend,
+                &device.id,
+                &mut pending_deletes,
+                &mut summary,
+                manifest,
+                &mut deletes_since_reopen,
+                true,
+            );
         }
 
         let (eff_cat, initial_date) = effective_category_and_date(item, &sidecar_pairs);
@@ -494,7 +890,7 @@ pub fn execute_transfer(
         let part_path = staging_dir.join(format!(".{safe_name}.{idx}.jmi-part"));
 
         // Fast path for MoveAndFreeSpace: if an earlier run already copied & SHA-256 verified this exact file
-        // to disk, verify the existing PC copy on SSD without re-downloading over USB, then remove from iPhone!
+        // to disk, verify the existing PC copy on SSD without re-downloading over USB, then queue for batch delete!
         if cfg.mode == TransferMode::MoveAndFreeSpace {
             if let Some(prev) = manifest.find_existing(item).cloned() {
                 let prev_path = PathBuf::from(&prev.dest_path);
@@ -502,14 +898,16 @@ pub fn execute_transfer(
                     && prev_path.exists()
                     && (item.size == 0 || prev.size == item.size)
                 {
-                    if let Ok((disk_size, disk_sha)) = sha256_file(&prev_path) {
+                    if let Ok((disk_size, disk_sha)) =
+                        sha256_file_with_buf(&prev_path, &mut fast_verify_buf)
+                    {
                         if disk_size == prev.size && disk_sha == prev.sha256 {
                             bytes_done_overall = bytes_done_overall.saturating_add(disk_size);
                             let safe_total = total_bytes.max(bytes_done_overall);
                             summary.skipped_count += 1;
                             summary.verified_count += 1;
 
-                            let sec = start_time.elapsed().as_secs_f64().max(0.05);
+                            let spd = speed_meter.record(bytes_done_overall);
                             on_progress(TransferProgress {
                                 current_index: idx + 1,
                                 total_items,
@@ -518,36 +916,17 @@ pub fn execute_transfer(
                                 current_file: item.name.clone(),
                                 current_folder: initial_rel_dir.clone(),
                                 stage: "Freeing space (already backed up)".to_string(),
-                                speed_bytes_per_sec: bytes_done_overall as f64 / sec,
+                                speed_bytes_per_sec: spd,
                                 verified_count: summary.verified_count,
                                 freed_bytes: summary.bytes_freed,
                             });
 
-                            let del_res = delete_with_retry(backend, &device.id, &item.object_id);
-                            match del_res {
-                                Ok(()) => {
-                                    summary.deleted_count += 1;
-                                    summary.bytes_freed = summary.bytes_freed.saturating_add(disk_size);
-                                    let _ = manifest.record_synced(ManifestEntry {
-                                        device_id: device.id.clone(),
-                                        persistent_id: item.persistent_id.clone(),
-                                        name: item.name.clone(),
-                                        size: disk_size,
-                                        created_ts: item.created_at.timestamp(),
-                                        sha256: prev.sha256,
-                                        dest_path: prev.dest_path,
-                                        deleted_from_device: true,
-                                        synced_at: Utc::now(),
-                                    });
-                                }
-                                Err(e) => {
-                                    summary.delete_failed_count += 1;
-                                    summary.issues.push(format!(
-                                        "{}: already backed up safely, but iPhone still refused delete ({e})",
-                                        item.name
-                                    ));
-                                }
-                            }
+                            pending_deletes.push(PendingDelete {
+                                item: item.clone(),
+                                written_bytes: disk_size,
+                                expected_sha: prev.sha256,
+                                dest_path: prev.dest_path,
+                            });
                             continue;
                         }
                     }
@@ -555,22 +934,23 @@ pub fn execute_transfer(
             }
         }
 
-        let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
+        let spd = speed_meter.record(bytes_done_overall);
         on_progress(TransferProgress {
             current_index: idx + 1,
             total_items,
             bytes_done: bytes_done_overall,
-            total_bytes,
+            total_bytes: total_bytes.max(bytes_done_overall),
             current_file: item.name.clone(),
             current_folder: initial_rel_dir.clone(),
             stage: "Copying".to_string(),
-            speed_bytes_per_sec: bytes_done_overall as f64 / elapsed,
+            speed_bytes_per_sec: spd,
             verified_count: summary.verified_count,
             freed_bytes: summary.bytes_freed,
         });
 
-        // Stream from device to .jmi-part (retry once on transient read error unless cancelled)
+        // Stream from device to pre-allocated 1 MB buffered .jmi-part (retry once on transient read error)
         let mut attempt = 0;
+        let need_fsync = cfg.mode == TransferMode::MoveAndFreeSpace;
         let stream_result: Result<(u64, String), String> = loop {
             attempt += 1;
             let _ = fs::remove_file(&part_path);
@@ -579,7 +959,12 @@ pub fn execute_transfer(
                 Ok(f) => f,
                 Err(e) => break Err(format!("Cannot create temp file: {e}")),
             };
-            let mut hw = HashingWriter::new(file);
+            // Pre-allocate NTFS extent for large files to eliminate fragmentation
+            if item.size >= 1024 * 1024 {
+                let _ = file.set_len(item.size);
+            }
+            let buffered = BufWriter::with_capacity(IO_BUF_SIZE, file);
+            let mut hw = HashingWriter::new(buffered);
             let mut item_bytes_so_far: u64 = 0;
             let mut last_emit = Instant::now();
 
@@ -593,16 +978,16 @@ pub fn execute_transfer(
                     if last_emit.elapsed() >= Duration::from_millis(80) {
                         last_emit = Instant::now();
                         let now_done = bytes_done_overall + item_bytes_so_far;
-                        let sec = start_time.elapsed().as_secs_f64().max(0.05);
+                        let live_spd = speed_meter.record(now_done);
                         on_progress(TransferProgress {
                             current_index: idx + 1,
                             total_items,
                             bytes_done: now_done,
-                            total_bytes,
+                            total_bytes: total_bytes.max(now_done),
                             current_file: item.name.clone(),
                             current_folder: initial_rel_dir.clone(),
                             stage: "Copying".to_string(),
-                            speed_bytes_per_sec: now_done as f64 / sec,
+                            speed_bytes_per_sec: live_spd,
                             verified_count: summary.verified_count,
                             freed_bytes: summary.bytes_freed,
                         });
@@ -612,10 +997,22 @@ pub fn execute_transfer(
 
             match read_res {
                 Ok(written) => match hw.finish() {
-                    Ok((f, sha)) => {
-                        if let Err(e) = f.sync_all() {
-                            let _ = fs::remove_file(&part_path);
-                            break Err(format!("Failed flushing file to disk: {e}"));
+                    Ok((bw, sha)) => {
+                        let f = match bw.into_inner() {
+                            Ok(f) => f,
+                            Err(e) => {
+                                let _ = fs::remove_file(&part_path);
+                                break Err(format!("Failed flushing write buffer: {}", e.error()));
+                            }
+                        };
+                        if written < item.size {
+                            let _ = f.set_len(written);
+                        }
+                        if need_fsync {
+                            if let Err(e) = f.sync_all() {
+                                let _ = fs::remove_file(&part_path);
+                                break Err(format!("Failed flushing file to disk: {e}"));
+                            }
                         }
                         drop(f);
                         if item.size > 0 && written != item.size {
@@ -642,7 +1039,7 @@ pub fn execute_transfer(
                         break Err("Cancelled by user".to_string());
                     }
                     if attempt < 2 {
-                        thread::sleep(Duration::from_millis(150));
+                        thread::sleep(Duration::from_millis(120));
                         continue;
                     }
                     break Err(err);
@@ -665,160 +1062,67 @@ pub fn execute_transfer(
 
         bytes_done_overall = bytes_done_overall.saturating_add(written_bytes);
 
-        // Refine date from embedded EXIF (Photos) / MP4 mvhd (Videos) when present for 100% accurate month sorting!
-        let true_date = if item.kind == MediaKind::Sidecar {
-            initial_date
-        } else {
-            extract_media_date(&part_path, initial_date)
-        };
-
-        let (desired_path, rel_dir, _) = resolve_item_destination(
-            &cfg.destination_dir,
-            item,
+        // Hand off staged file to the background verifier thread so USB can immediately read the next file!
+        let job = StagedItemJob {
+            item: item.clone(),
+            part_path,
             eff_cat,
-            true_date,
-            cfg.folder_layout,
-            &archive_index,
-        );
-
-        if let Some(parent) = desired_path.parent() {
-            let existed = parent.exists();
-            if let Err(e) = fs::create_dir_all(parent) {
-                let _ = fs::remove_file(&part_path);
-                summary.failed_count += 1;
-                summary
-                    .issues
-                    .push(format!("{}: failed to create folder ({e})", item.name));
-                continue;
-            }
-            if !existed && created_dirs.insert(parent.to_path_buf()) {
-                summary.folders_created += 1;
-            }
-        }
-
-        // Collision-safe final path resolution
-        let final_path = match resolve_unique_or_identical(&desired_path, written_bytes, &expected_sha) {
-            Ok(DestResolution::WriteTo(target)) => {
-                if let Err(e) = fs::rename(&part_path, &target) {
-                    let _ = fs::remove_file(&part_path);
-                    summary.failed_count += 1;
-                    summary
-                        .issues
-                        .push(format!("{}: failed saving to final path ({e})", item.name));
-                    continue;
-                }
-                let secs = true_date.timestamp().max(0) as u64;
-                if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
-                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&target) {
-                        let _ = f.set_times(FileTimes::new().set_modified(sys_t));
-                    }
-                }
-                summary.copied_count += 1;
-                summary.bytes_copied = summary.bytes_copied.saturating_add(written_bytes);
-                target
-            }
-            Ok(DestResolution::AlreadyIdentical(existing_path)) => {
-                // Exact identical file already exists in your archive! Clean up temp file.
-                let _ = fs::remove_file(&part_path);
-                summary.skipped_count += 1;
-                existing_path
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&part_path);
-                summary.failed_count += 1;
-                summary.issues.push(format!("{}: {e}", item.name));
-                continue;
-            }
+            initial_date,
+            written_bytes,
+            expected_sha,
         };
+        if verify_tx.send(job).is_err() {
+            summary.failed_count += 1;
+            summary
+                .issues
+                .push(format!("{}: verifier worker stopped unexpectedly", item.name));
+            break;
+        }
+    }
 
-        // Independent disk readback verification before ever deleting from iPhone!
-        let sec = start_time.elapsed().as_secs_f64().max(0.05);
-        let safe_total = total_bytes.max(bytes_done_overall);
+    // Close verifier input channel and drain all remaining in-flight background verifications
+    drop(verify_tx);
+    let _ = verifier_handle.join();
+    while let Ok(out) = done_rx.recv() {
+        apply_verified_outcome(
+            out,
+            &mut summary,
+            &mut created_dirs,
+            manifest,
+            &mut pending_deletes,
+            &device.id,
+            cfg.mode,
+        );
+    }
+
+    // Flush any remaining verified deletes (skip new deletes if user explicitly clicked Stop Safely)
+    if !summary.cancelled && !pending_deletes.is_empty() {
+        let spd = speed_meter.record(bytes_done_overall);
         on_progress(TransferProgress {
-            current_index: idx + 1,
+            current_index: total_items,
             total_items,
             bytes_done: bytes_done_overall,
-            total_bytes: safe_total,
-            current_file: item.name.clone(),
-            current_folder: rel_dir.clone(),
-            stage: "Verifying".to_string(),
-            speed_bytes_per_sec: bytes_done_overall as f64 / sec,
+            total_bytes: total_bytes.max(bytes_done_overall),
+            current_file: format!("Finalizing {} verified items", pending_deletes.len()),
+            current_folder: String::new(),
+            stage: "Freeing space".to_string(),
+            speed_bytes_per_sec: spd,
             verified_count: summary.verified_count,
             freed_bytes: summary.bytes_freed,
         });
-
-        let verified_ok = match sha256_file(&final_path) {
-            Ok((disk_size, disk_sha)) if disk_size == written_bytes && disk_sha == expected_sha => {
-                summary.verified_count += 1;
-                true
-            }
-            Ok((disk_size, _)) => {
-                summary.failed_count += 1;
-                summary.issues.push(format!(
-                    "{}: disk verification mismatch (size {disk_size} vs {written_bytes}); original kept safely on iPhone",
-                    item.name
-                ));
-                false
-            }
-            Err(e) => {
-                summary.failed_count += 1;
-                summary.issues.push(format!(
-                    "{}: disk verification failed ({e}); original kept safely on iPhone",
-                    item.name
-                ));
-                false
-            }
-        };
-
-        if !verified_ok {
-            continue;
-        }
-
-        // Delete from iPhone ONLY in MoveAndFreeSpace mode AND ONLY after full readback SHA-256 verification!
-        let mut deleted_from_device = false;
-        if cfg.mode == TransferMode::MoveAndFreeSpace {
-            let sec = start_time.elapsed().as_secs_f64().max(0.05);
-            on_progress(TransferProgress {
-                current_index: idx + 1,
-                total_items,
-                bytes_done: bytes_done_overall,
-                total_bytes,
-                current_file: item.name.clone(),
-                current_folder: rel_dir,
-                stage: "Freeing space".to_string(),
-                speed_bytes_per_sec: bytes_done_overall as f64 / sec,
-                verified_count: summary.verified_count,
-                freed_bytes: summary.bytes_freed,
-            });
-
-            match delete_with_retry(backend, &device.id, &item.object_id) {
-                Ok(()) => {
-                    deleted_from_device = true;
-                    summary.deleted_count += 1;
-                    summary.bytes_freed = summary.bytes_freed.saturating_add(written_bytes);
-                }
-                Err(e) => {
-                    summary.delete_failed_count += 1;
-                    summary.issues.push(format!(
-                        "{}: backed up safely, but could not remove from iPhone ({e})",
-                        item.name
-                    ));
-                }
-            }
-        }
-
-        let _ = manifest.record_synced(ManifestEntry {
-            device_id: device.id.clone(),
-            persistent_id: item.persistent_id.clone(),
-            name: item.name.clone(),
-            size: written_bytes,
-            created_ts: item.created_at.timestamp(),
-            sha256: expected_sha,
-            dest_path: final_path.to_string_lossy().to_string(),
-            deleted_from_device,
-            synced_at: Utc::now(),
-        });
+        flush_delete_batch(
+            backend,
+            &device.id,
+            &mut pending_deletes,
+            &mut summary,
+            manifest,
+            &mut deletes_since_reopen,
+            false,
+        );
     }
+
+    let _ = manifest.flush();
+    manifest.close_writer();
 
     // Remove staging folder if empty
     let _ = fs::remove_dir(&staging_dir);
@@ -848,24 +1152,7 @@ pub fn execute_transfer(
     summary
 }
 
-fn delete_with_retry(
-    backend: &mut dyn DeviceBackend,
-    device_id: &str,
-    object_id: &str,
-) -> Result<(), String> {
-    match backend.delete_item(device_id, object_id) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            // Only retry transient busy errors; do not stall on refused/access-denied deletes
-            if err.to_ascii_lowercase().contains("busy") {
-                thread::sleep(Duration::from_millis(250));
-                backend.delete_item(device_id, object_id)
-            } else {
-                Err(err)
-            }
-        }
-    }
-}
+// (Legacy single-item delete helper removed; batched delete handles transient busy retries inline.)
 
 pub enum WorkerCommand {
     ScanNow {

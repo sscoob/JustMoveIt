@@ -34,6 +34,24 @@ pub trait DeviceBackend {
 
     /// Permanently deletes a single verified object from the device.
     fn delete_item(&mut self, device_id: &str, object_id: &str) -> Result<(), String>;
+
+    /// Permanently deletes a batch of verified objects in one device round-trip when supported.
+    /// Returns one `Result<(), String>` per input `object_id` in the exact same order.
+    fn delete_items_batch(
+        &mut self,
+        device_id: &str,
+        object_ids: &[String],
+    ) -> Vec<Result<(), String>> {
+        object_ids
+            .iter()
+            .map(|id| self.delete_item(device_id, id))
+            .collect()
+    }
+
+    /// Cleanly closes and reopens the device handle to clear driver/PTP session throttling on long runs.
+    fn reopen_device(&mut self, _device_id: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Checks if a device name or manufacturer looks like an Apple iPhone/iPad.

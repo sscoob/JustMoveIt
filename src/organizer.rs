@@ -2,7 +2,7 @@ use crate::archive::{extract_media_date, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::engine::{
     build_sidecar_pair_map, effective_category_and_date, item_enabled, resolve_item_destination,
-    resolve_unique_or_identical, sha256_file, DestResolution,
+    resolve_unique_or_identical, sha256_file_with_buf, DestResolution, SpeedMeter,
 };
 use crate::manifest::SyncManifest;
 use crate::model::{
@@ -300,7 +300,8 @@ pub fn execute_local_organize(
 ) -> TransferSummary {
     let total_items = plan.items.len();
     let total_bytes = plan.total_bytes;
-    let start_time = Instant::now();
+    let mut speed_meter = SpeedMeter::new();
+    let mut io_buf = vec![0u8; 1024 * 1024];
     let _awake = if cfg.keep_awake {
         Some(KeepAwakeGuard::acquire())
     } else {
@@ -339,16 +340,16 @@ pub fn execute_local_organize(
             break;
         }
 
-        let elapsed = start_time.elapsed().as_secs_f64().max(0.05);
+        let live_spd = speed_meter.record(bytes_done);
         on_progress(TransferProgress {
             current_index: idx + 1,
             total_items,
             bytes_done,
-            total_bytes,
+            total_bytes: total_bytes.max(bytes_done),
             current_file: item.device_item.name.clone(),
             current_folder: item.planned_rel_dir.clone(),
             stage: if move_files { "Moving" } else { "Sorting" }.to_string(),
-            speed_bytes_per_sec: bytes_done as f64 / elapsed,
+            speed_bytes_per_sec: live_spd,
             verified_count: summary.verified_count,
             freed_bytes: summary.bytes_freed,
         });
@@ -369,7 +370,7 @@ pub fn execute_local_organize(
             summary.folders_created += 1;
         }
 
-        let (src_size, src_sha) = match sha256_file(&item.source_path) {
+        let (src_size, src_sha) = match sha256_file_with_buf(&item.source_path, &mut io_buf) {
             Ok(v) => v,
             Err(e) => {
                 summary.failed_count += 1;
@@ -378,34 +379,52 @@ pub fn execute_local_organize(
             }
         };
 
+        let mut moved_in_place = false;
         let target_path = match resolve_unique_or_identical(&item.planned_dest, src_size, &src_sha) {
             Ok(DestResolution::WriteTo(dest)) => {
-                let part = parent.join(format!(".{}.{idx}.jmi-part", crate::model::sanitize_filename(&item.device_item.name)));
-                if let Err(e) = copy_stream_cancellable(&item.source_path, &part, cancel) {
-                    let _ = fs::remove_file(&part);
-                    if cancel.load(Ordering::Relaxed) {
-                        summary.cancelled = true;
-                        break;
+                // Fast path: when moving on the same volume, atomic rename is instant with zero disk duplication
+                if move_files && fs::rename(&item.source_path, &dest).is_ok() {
+                    moved_in_place = true;
+                    summary.copied_count += 1;
+                    summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
+                    summary.deleted_count += 1;
+                    summary.bytes_freed = summary.bytes_freed.saturating_add(src_size);
+                    dest
+                } else {
+                    let part = parent.join(format!(
+                        ".{}.{idx}.jmi-part",
+                        crate::model::sanitize_filename(&item.device_item.name)
+                    ));
+                    if let Err(e) =
+                        copy_stream_cancellable(&item.source_path, &part, cancel, &mut io_buf)
+                    {
+                        let _ = fs::remove_file(&part);
+                        if cancel.load(Ordering::Relaxed) {
+                            summary.cancelled = true;
+                            break;
+                        }
+                        summary.failed_count += 1;
+                        summary.issues.push(format!("{}: {e}", item.device_item.name));
+                        continue;
                     }
-                    summary.failed_count += 1;
-                    summary.issues.push(format!("{}: {e}", item.device_item.name));
-                    continue;
-                }
-                if let Err(e) = fs::rename(&part, &dest) {
-                    let _ = fs::remove_file(&part);
-                    summary.failed_count += 1;
-                    summary.issues.push(format!("{}: finalize failed ({e})", item.device_item.name));
-                    continue;
-                }
-                let secs = item.device_item.created_at.timestamp().max(0) as u64;
-                if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
-                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
-                        let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+                    if let Err(e) = fs::rename(&part, &dest) {
+                        let _ = fs::remove_file(&part);
+                        summary.failed_count += 1;
+                        summary
+                            .issues
+                            .push(format!("{}: finalize failed ({e})", item.device_item.name));
+                        continue;
                     }
+                    let secs = item.device_item.created_at.timestamp().max(0) as u64;
+                    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+                        }
+                    }
+                    summary.copied_count += 1;
+                    summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
+                    dest
                 }
-                summary.copied_count += 1;
-                summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
-                dest
             }
             Ok(DestResolution::AlreadyIdentical(existing_path)) => {
                 summary.skipped_count += 1;
@@ -421,22 +440,27 @@ pub fn execute_local_organize(
         bytes_done = bytes_done.saturating_add(src_size);
 
         // Verify SHA-256 on destination disk before removing source!
-        let verified = match sha256_file(&target_path) {
-            Ok((dsize, dsha)) if dsize == src_size && dsha == src_sha => {
-                summary.verified_count += 1;
-                true
-            }
-            _ => {
-                summary.failed_count += 1;
-                summary.issues.push(format!(
-                    "{}: verification mismatch; original kept untouched",
-                    item.device_item.name
-                ));
-                false
+        let verified = if moved_in_place {
+            summary.verified_count += 1;
+            true
+        } else {
+            match sha256_file_with_buf(&target_path, &mut io_buf) {
+                Ok((dsize, dsha)) if dsize == src_size && dsha == src_sha => {
+                    summary.verified_count += 1;
+                    true
+                }
+                _ => {
+                    summary.failed_count += 1;
+                    summary.issues.push(format!(
+                        "{}: verification mismatch; original kept untouched",
+                        item.device_item.name
+                    ));
+                    false
+                }
             }
         };
 
-        if verified && move_files {
+        if verified && move_files && !moved_in_place {
             match fs::remove_file(&item.source_path) {
                 Ok(()) => {
                     summary.deleted_count += 1;
@@ -485,22 +509,35 @@ pub fn execute_local_organize(
     summary
 }
 
-fn copy_stream_cancellable(src: &Path, dst: &Path, cancel: &AtomicBool) -> Result<(), String> {
+fn copy_stream_cancellable(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    buf: &mut [u8],
+) -> Result<(), String> {
     let mut r = File::open(src).map_err(|e| format!("Cannot read source: {e}"))?;
-    let mut w = File::create(dst).map_err(|e| format!("Cannot write destination: {e}"))?;
-    let mut buf = vec![0u8; 256 * 1024];
+    let w = File::create(dst).map_err(|e| format!("Cannot write destination: {e}"))?;
+    if let Ok(meta) = r.metadata() {
+        if meta.len() >= 1024 * 1024 {
+            let _ = w.set_len(meta.len());
+        }
+    }
+    let mut bw = std::io::BufWriter::with_capacity(1024 * 1024, w);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled by user".to_string());
         }
-        let n = r.read(&mut buf).map_err(|e| format!("Read error: {e}"))?;
+        let n = r.read(buf).map_err(|e| format!("Read error: {e}"))?;
         if n == 0 {
             break;
         }
-        w.write_all(&buf[..n])
+        bw.write_all(&buf[..n])
             .map_err(|e| format!("Write error: {e}"))?;
     }
-    w.flush().map_err(|e| format!("Flush error: {e}"))?;
-    w.sync_all().map_err(|e| format!("Sync error: {e}"))?;
+    bw.flush().map_err(|e| format!("Flush error: {e}"))?;
+    let f = bw
+        .into_inner()
+        .map_err(|e| format!("Flush error: {}", e.error()))?;
+    f.sync_all().map_err(|e| format!("Sync error: {e}"))?;
     Ok(())
 }

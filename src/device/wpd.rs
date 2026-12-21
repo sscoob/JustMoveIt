@@ -10,16 +10,15 @@ use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::PortableDevices::{
     IPortableDevice, IPortableDeviceContent, IPortableDeviceKeyCollection, IPortableDeviceManager,
-    IPortableDevicePropVariantCollection, IPortableDeviceProperties, IPortableDeviceValues,
-    PortableDeviceFTM, PortableDeviceKeyCollection, PortableDeviceManager,
+    IPortableDevicePropVariantCollection, IPortableDeviceProperties, IPortableDeviceResources,
+    IPortableDeviceValues, PortableDeviceFTM, PortableDeviceKeyCollection, PortableDeviceManager,
     PortableDevicePropVariantCollection, PortableDeviceValues, PORTABLE_DEVICE_DELETE_NO_RECURSION,
     WPD_CLIENT_DESIRED_ACCESS, WPD_CLIENT_MAJOR_VERSION, WPD_CLIENT_MINOR_VERSION, WPD_CLIENT_NAME,
     WPD_CLIENT_REVISION, WPD_CLIENT_SECURITY_QUALITY_OF_SERVICE, WPD_CONTENT_TYPE_FOLDER,
-    WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_OBJECT_CAN_DELETE,
-    WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_AUTHORED, WPD_OBJECT_DATE_CREATED,
-    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME,
-    WPD_OBJECT_PERSISTENT_UNIQUE_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT, WPD_STORAGE_CAPACITY,
-    WPD_STORAGE_FREE_SPACE_IN_BYTES,
+    WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_OBJECT_CAN_DELETE, WPD_OBJECT_CONTENT_TYPE,
+    WPD_OBJECT_DATE_AUTHORED, WPD_OBJECT_DATE_CREATED, WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME,
+    WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_PERSISTENT_UNIQUE_ID, WPD_OBJECT_SIZE,
+    WPD_RESOURCE_DEFAULT, WPD_STORAGE_CAPACITY, WPD_STORAGE_FREE_SPACE_IN_BYTES,
 };
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows::Win32::Storage::FileSystem::SECURITY_IMPERSONATION;
@@ -36,6 +35,10 @@ pub struct WpdBackend {
     manager: Option<IPortableDeviceManager>,
     open_device_id: Option<String>,
     open_device: Option<IPortableDevice>,
+    open_content: Option<IPortableDeviceContent>,
+    open_resources: Option<IPortableDeviceResources>,
+    /// Reusable USB stream read buffer (avoids 2 MB heap alloc + zero-fill per file).
+    read_buf: Vec<u8>,
 }
 
 impl WpdBackend {
@@ -52,6 +55,9 @@ impl WpdBackend {
                 manager: Some(manager),
                 open_device_id: None,
                 open_device: None,
+                open_content: None,
+                open_resources: None,
+                read_buf: vec![0u8; 2 * 1024 * 1024],
             })
         }
     }
@@ -80,13 +86,48 @@ impl WpdBackend {
                     .map_err(|e| friendly_wpd_error(&format!("Could not open device: {e}")))?;
             }
 
+            let content = device.Content().ok();
+            let resources = content.as_ref().and_then(|c| c.Transfer().ok());
+
             self.open_device_id = Some(device_id.to_string());
             self.open_device = Some(device.clone());
+            self.open_content = content;
+            self.open_resources = resources;
             Ok(device)
         }
     }
 
+    fn ensure_content(&mut self, device_id: &str) -> Result<IPortableDeviceContent, String> {
+        let device = self.ensure_open(device_id)?;
+        if let Some(c) = &self.open_content {
+            return Ok(c.clone());
+        }
+        unsafe {
+            let content = device
+                .Content()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to access device content: {e}")))?;
+            self.open_content = Some(content.clone());
+            Ok(content)
+        }
+    }
+
+    fn ensure_resources(&mut self, device_id: &str) -> Result<IPortableDeviceResources, String> {
+        let content = self.ensure_content(device_id)?;
+        if let Some(r) = &self.open_resources {
+            return Ok(r.clone());
+        }
+        unsafe {
+            let resources = content
+                .Transfer()
+                .map_err(|e| friendly_wpd_error(&format!("Failed to start transfer interface: {e}")))?;
+            self.open_resources = Some(resources.clone());
+            Ok(resources)
+        }
+    }
+
     pub fn close_device(&mut self) {
+        self.open_resources = None;
+        self.open_content = None;
         if let Some(dev) = self.open_device.take() {
             unsafe {
                 let _ = dev.Close();
@@ -390,17 +431,10 @@ impl DeviceBackend for WpdBackend {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(u64),
     ) -> Result<u64, String> {
-        let device = self.ensure_open(device_id)?;
+        let resources = self.ensure_resources(device_id)?;
         unsafe {
-            let content = device
-                .Content()
-                .map_err(|e| friendly_wpd_error(&format!("Failed to access device content: {e}")))?;
-            let resources = content
-                .Transfer()
-                .map_err(|e| friendly_wpd_error(&format!("Failed to start transfer interface: {e}")))?;
-
             let wide_obj = to_wide_null(object_id);
-            let mut optimal_size: u32 = 256 * 1024;
+            let mut optimal_size: u32 = 1024 * 1024;
             let mut stream_opt: Option<IStream> = None;
 
             resources
@@ -414,8 +448,12 @@ impl DeviceBackend for WpdBackend {
                 .map_err(|e| friendly_wpd_error(&format!("Failed to open iPhone file stream: {e}")))?;
 
             let stream = stream_opt.ok_or_else(|| "Device returned empty file stream".to_string())?;
-            let buf_size = (optimal_size as usize).clamp(64 * 1024, 2 * 1024 * 1024);
-            let mut buf = vec![0u8; buf_size];
+            // Keep bulk USB read chunks large (512 KB..2 MB) using the reusable buffer (zero per-file allocs)
+            let chunk_len = (optimal_size as usize).clamp(512 * 1024, 2 * 1024 * 1024);
+            if self.read_buf.len() < chunk_len {
+                self.read_buf.resize(chunk_len, 0);
+            }
+            let buf = &mut self.read_buf[..chunk_len];
             let mut total_written: u64 = 0;
 
             loop {
@@ -449,34 +487,76 @@ impl DeviceBackend for WpdBackend {
     }
 
     fn delete_item(&mut self, device_id: &str, object_id: &str) -> Result<(), String> {
-        let device = self.ensure_open(device_id)?;
-        unsafe {
-            let content = device
-                .Content()
-                .map_err(|e| friendly_wpd_error(&format!("Failed to access device content: {e}")))?;
+        let single = [object_id.to_string()];
+        self.delete_items_batch(device_id, &single)
+            .into_iter()
+            .next()
+            .unwrap_or(Ok(()))
+    }
 
-            let to_delete: IPortableDevicePropVariantCollection = CoCreateInstance(
+    fn delete_items_batch(
+        &mut self,
+        device_id: &str,
+        object_ids: &[String],
+    ) -> Vec<Result<(), String>> {
+        if object_ids.is_empty() {
+            return Vec::new();
+        }
+        let content = match self.ensure_content(device_id) {
+            Ok(c) => c,
+            Err(e) => return vec![Err(e); object_ids.len()],
+        };
+
+        unsafe {
+            let to_delete: IPortableDevicePropVariantCollection = match CoCreateInstance(
                 &PortableDevicePropVariantCollection,
                 None,
                 CLSCTX_INPROC_SERVER,
-            )
-            .map_err(|e| format!("Failed to create delete collection: {e}"))?;
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    return vec![
+                        Err(format!("Failed to create delete collection: {e}"));
+                        object_ids.len()
+                    ]
+                }
+            };
 
-            // Build VT_LPWSTR PROPVARIANT via PortableDeviceValues to guarantee valid CoTaskMem allocation
             let helper: IPortableDeviceValues =
-                CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
-                    .map_err(|e| format!("Failed to create helper values: {e}"))?;
-            let wide_obj = to_wide_null(object_id);
-            helper
-                .SetStringValue(&WPD_OBJECT_NAME, PCWSTR(wide_obj.as_ptr()))
-                .map_err(|e| format!("Failed to set delete target: {e}"))?;
-            let pv = helper
-                .GetValue(&WPD_OBJECT_NAME)
-                .map_err(|e| format!("Failed to get delete PROPVARIANT: {e}"))?;
+                match CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return vec![
+                            Err(format!("Failed to create helper values: {e}"));
+                            object_ids.len()
+                        ]
+                    }
+                };
 
-            to_delete
-                .Add(&pv)
-                .map_err(|e| format!("Failed to queue delete target: {e}"))?;
+            for object_id in object_ids {
+                let wide_obj = to_wide_null(object_id);
+                if let Err(e) = helper.SetStringValue(&WPD_OBJECT_NAME, PCWSTR(wide_obj.as_ptr())) {
+                    return vec![
+                        Err(format!("Failed to set delete target: {e}"));
+                        object_ids.len()
+                    ];
+                }
+                let pv = match helper.GetValue(&WPD_OBJECT_NAME) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return vec![
+                            Err(format!("Failed to get delete PROPVARIANT: {e}"));
+                            object_ids.len()
+                        ]
+                    }
+                };
+                if let Err(e) = to_delete.Add(&pv) {
+                    return vec![
+                        Err(format!("Failed to queue delete target: {e}"));
+                        object_ids.len()
+                    ];
+                }
+            }
 
             let mut results: Option<IPortableDevicePropVariantCollection> = None;
             let hr = content.Delete(
@@ -484,37 +564,53 @@ impl DeviceBackend for WpdBackend {
                 &to_delete,
                 &mut results,
             );
-            if let Err(e) = hr {
-                return Err(friendly_wpd_error(&format!(
-                    "Could not remove item from iPhone: {e}"
-                )));
-            }
 
-            // Inspect per-item HRESULT in results if provided
+            let mut per_item: Vec<Result<(), String>> = vec![Ok(()); object_ids.len()];
+            let mut parsed_any_error = false;
+
             if let Some(res_coll) = results {
                 let cnt = 0u32;
-                if res_coll.GetCount(&cnt).is_ok() && cnt > 0 {
-                    let mut item_pv = PROPVARIANT::default();
-                    if res_coll
-                        .GetAt(0, &mut item_pv as *mut PROPVARIANT as *const PROPVARIANT)
-                        .is_ok()
-                    {
-                        let raw_vt = item_pv.as_raw().Anonymous.Anonymous.vt;
-                        if raw_vt == windows::Win32::System::Variant::VT_ERROR.0 {
-                            let scode = item_pv.as_raw().Anonymous.Anonymous.Anonymous.scode;
-                            if scode < 0 {
-                                return Err(friendly_wpd_error(&format!(
-                                    "iPhone refused delete (0x{:08X})",
-                                    scode as u32
-                                )));
+                if res_coll.GetCount(&cnt).is_ok() {
+                    let n = (cnt as usize).min(object_ids.len());
+                    for (i, slot) in per_item.iter_mut().enumerate().take(n) {
+                        let mut item_pv = PROPVARIANT::default();
+                        if res_coll
+                            .GetAt(i as u32, &mut item_pv as *mut PROPVARIANT as *const PROPVARIANT)
+                            .is_ok()
+                        {
+                            let raw_vt = item_pv.as_raw().Anonymous.Anonymous.vt;
+                            if raw_vt == windows::Win32::System::Variant::VT_ERROR.0 {
+                                let scode = item_pv.as_raw().Anonymous.Anonymous.Anonymous.scode;
+                                if scode < 0 {
+                                    parsed_any_error = true;
+                                    *slot = Err(friendly_wpd_error(&format!(
+                                        "iPhone refused delete (0x{:08X})",
+                                        scode as u32
+                                    )));
+                                }
                             }
                         }
                     }
                 }
             }
 
-            Ok(())
+            if let Err(e) = hr {
+                if !parsed_any_error {
+                    let msg = friendly_wpd_error(&format!("Could not remove item from iPhone: {e}"));
+                    for slot in &mut per_item {
+                        *slot = Err(msg.clone());
+                    }
+                }
+            }
+
+            per_item
         }
+    }
+
+    fn reopen_device(&mut self, device_id: &str) -> Result<(), String> {
+        self.close_device();
+        std::thread::sleep(Duration::from_millis(80));
+        self.ensure_open(device_id).map(|_| ())
     }
 }
 

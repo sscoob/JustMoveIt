@@ -781,3 +781,60 @@ fn identical_file_at_suffix_2_verifies_exact_matched_path() {
     assert!(!phone.join("DCIM/IMG_001.JPG").exists());
     assert!(!dest.join("Photos/IMG_001_3.JPG").exists());
 }
+
+#[test]
+fn pipelined_batch_move_transfers_60_items_across_delete_batch_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let dest = tmp.path().join("Personal");
+    let data = tmp.path().join("appdata");
+
+    // 60 files > DELETE_BATCH_SIZE (48) to exercise both mid-run batch delete AND final flush
+    for i in 0..60u32 {
+        let payload = format!("photo-payload-{i:04}-{}", "x".repeat(4096));
+        write_bytes_with_local_date(
+            &phone.join(format!("DCIM/100APPLE/IMG_{i:04}.HEIC")),
+            payload.as_bytes(),
+            2025,
+            12,
+            (i % 28) + 1,
+        );
+    }
+
+    let cfg = AppConfig {
+        destination_dir: dest.clone(),
+        mode: TransferMode::MoveAndFreeSpace,
+        folder_layout: FolderLayout::ArchiveTimeline,
+        archive_start_year: 2024,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let mut backend = FolderMockBackend::new(phone.clone());
+    let mut manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let cancel = AtomicBool::new(false);
+    let (dev, items) = backend
+        .scan_device(&devices[0].id, &cancel, &mut |_| {})
+        .unwrap();
+    assert_eq!(items.len(), 60);
+
+    let summary = execute_transfer(&mut backend, &dev, &items, &cfg, &mut manifest, &cancel, |_| {});
+    assert!(!summary.cancelled);
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.delete_failed_count, 0);
+    assert_eq!(summary.copied_count, 60);
+    assert_eq!(summary.verified_count, 60);
+    assert_eq!(summary.deleted_count, 60);
+    assert!(summary.issues.is_empty());
+
+    // Every source removed, every destination intact, and reloaded manifest has all 60 marked deleted
+    let reloaded = SyncManifest::load(&data);
+    assert_eq!(reloaded.total_synced_items(), 60);
+    for i in 0..60u32 {
+        assert!(!phone.join(format!("DCIM/100APPLE/IMG_{i:04}.HEIC")).exists());
+        assert!(dest
+            .join(format!("Photos/24_December, 2025/IMG_{i:04}.HEIC"))
+            .exists());
+    }
+}
