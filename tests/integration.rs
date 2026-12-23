@@ -580,6 +580,18 @@ fn wifi_drop_server_sorts_into_archive_timeline_with_pin_auth() {
         resp
     };
 
+    // The short link starts locked. Only the direct QR link embeds the session token.
+    let locked = send_http(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(locked.starts_with("HTTP/1.1 200"));
+    assert!(locked.contains("const authed = false;"));
+    assert!(!locked.contains(&srv.info.token));
+    let direct = send_http(
+        format!("GET /?t={} HTTP/1.1\r\nHost: localhost\r\n\r\n", srv.info.token).as_bytes(),
+    );
+    assert!(direct.contains("const authed = true;"));
+    assert!(direct.contains(&srv.info.token));
+    assert!(direct.contains("role=\"progressbar\""));
+
     // Wrong PIN -> 401
     let bad_auth = send_http(
         b"POST /auth HTTP/1.1\r\nHost: localhost\r\nContent-Length: 6\r\n\r\n000000",

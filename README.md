@@ -25,8 +25,8 @@ Grab the latest release from **[GitHub Releases](https://github.com/sscoob/JustM
 
 | Option | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.3.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
-| **Portable Single Exe** | `JustMoveIt.exe` (~3.65 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
+| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.4.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
+| **Portable Single Exe** | `JustMoveIt.exe` (~3.7 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
 
 ---
 
@@ -45,7 +45,8 @@ JustMoveIt talks directly to your plugged-in iPhone using native **Windows Porta
 - **Automatic Numbered Chronological Archive**: Splits `Photos\`, `Videos\`, and `Files\` into oldest-to-newest numbered month folders (`03_March, 2024` → `24_December, 2025` → `37_January, 2027`), automatically reuses existing tagged folders like `11_November, 2024 (DONE)`, pairs `.AAE`/`.XMP` edit sidecars with their matching media, and auto-creates future months.
 - **True Capture Date (EXIF + Video Atoms)**: Reads embedded EXIF `DateTimeOriginal` (`.HEIC`, `.JPG`, `.PNG`, `.DNG`, `.WebP`, `.AVIF`) and QuickTime/MP4 `mvhd` creation atoms in local time so media always lands in the exact right month.
 - **Verify-Before-Delete Safety**: Every file streams to a same-volume `.jmi-part` staging file, computes SHA-256, flushes with `sync_all()` in Move mode, atomically renames (collision-safe `_2`/`_3`), independently re-reads from SSD to verify size + SHA-256, logs to `%LOCALAPPDATA%\JustMoveIt\manifest.jsonl`, and **only then** deletes from iPhone (originals before `IMG_E*` edits and `.AAE` sidecars).
-- **Live Progress Bars Everywhere**: Determinate folder-by-folder progress bar with live item/GB counters and **Cancel** during USB iPhone scanning, plus tall ruler-ticked progress bars with live `MB/s`, `ETA`, `Verified`, and `Freed` telemetry.
+- **Live Progress Bars & Throughput Sparkline**: Determinate folder-by-folder progress bar with live item/GB counters and **Cancel** during USB iPhone scanning, plus tall ruler-ticked progress bars with a 40-sample live `MB/s` sparkline, `ETA`, `Verified`, and `Freed` telemetry.
+- **Comfort & Power UX**: Above-the-fold `900×720` dashboard layout, keyboard shortcuts (`F5`/`Ctrl+R`, `Ctrl+1..5`, `Esc`), auto-fading toast notifications, drag-and-drop folders onto **Organize PC**, instant folder-preview search & Explorer quick-open, matching OLED mobile Wi-Fi upload page, and 0% idle CPU.
 - **Smart & Custom Filters (Instant <10ms Preview)**: Presets (`All new items`, `Keep this month`, `Older than 30d`, `Older than 90d`) + **`Custom`** (`Older than N days`, `Before date`, `Date range`, `Any date`, `Min file size MB`, and instant `Photos / Videos / Files` toggles).
 - **Wi-Fi Files Drop & Organize PC Folder**: Built-in local PIN + QR server for iOS **Files** app documents (zero iPhone app) + instant same-volume PC folder auto-organizer.
 

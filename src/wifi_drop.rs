@@ -610,111 +610,159 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
     let init_token = escape_json(token);
     let init_authed = if authed { "true" } else { "false" };
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#141416">
 <title>JustMoveIt — Send from iPhone</title>
 <style>
-  * {{ box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-  body {{ margin: 0; background: #fff; color: #111; padding: 24px 18px 40px; max-width: 480px; margin-inline: auto; }}
-  h1 {{ font-size: 24px; margin: 0 0 6px; letter-spacing: -0.02em; }}
-  p {{ margin: 0 0 18px; color: #52525b; font-size: 15px; line-height: 1.45; }}
-  .card {{ background: #f5f5f7; border: 1px solid #e4e4e7; border-radius: 16px; padding: 20px; margin-bottom: 16px; }}
-  .btn {{ display: block; width: 100%; padding: 16px; border: 0; border-radius: 12px; background: #2563eb; color: #fff; font-size: 17px; font-weight: 600; text-align: center; cursor: pointer; }}
-  .btn:active {{ opacity: 0.88; }}
-  input[type=text] {{ width: 100%; padding: 14px; font-size: 22px; letter-spacing: 6px; text-align: center; border-radius: 12px; border: 1px solid #d4d4d8; margin-bottom: 12px; }}
-  .item {{ display: flex; justify-content: space-between; align-items: center; padding: 10px 0; border-bottom: 1px solid #e4e4e7; font-size: 14px; gap: 10px; }}
-  .item:last-child {{ border-bottom: 0; }}
-  .name {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-weight: 500; }}
-  .ok {{ color: #16a34a; font-weight: 600; }}
-  .err {{ color: #dc2626; font-weight: 600; }}
-  .bar-bg {{ height: 8px; background: #e4e4e7; border-radius: 99px; overflow: hidden; margin-top: 12px; }}
-  .bar {{ height: 100%; width: 0%; background: #2563eb; transition: width 0.1s; }}
-  .hidden {{ display: none; }}
+  :root {{ color-scheme:dark; --signal:#18f260; --muted:#acafb9; --rim:#303036; --well:#19191d; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:auto; max-width:520px; padding:calc(env(safe-area-inset-top) + 26px) max(16px,env(safe-area-inset-left)) calc(env(safe-area-inset-bottom) + 28px) max(16px,env(safe-area-inset-right)); background:#141416; color:#f5f5f7; font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; }}
+  header,.line {{ display:flex; align-items:center; gap:12px; }}
+  header {{ margin:0 4px 22px; font-weight:700; font-size:18px; }}
+  header::before {{ content:"→"; background:var(--signal); color:black; font-size:24px; border-radius:10px; width:36px; text-align:center; }}
+  .tag {{ margin-left:auto; font-size:11px; letter-spacing:.1em; color:var(--muted); }}
+  .tag::before {{ content:""; display:inline-block; background:var(--signal); box-shadow:0 0 9px #18f26088; border-radius:50%; width:7px; height:7px; margin-right:8px; }}
+  main {{ background:#070709; border:1px solid var(--rim); border-radius:20px; padding:22px 18px; box-shadow:inset 0 1px #ffffff14; }}
+  main::before {{ content:""; display:block; width:36px; height:3px; margin:-23px 0 22px; border-radius:2px; background:var(--signal); }}
+  h1 {{ font-size:28px; letter-spacing:-.035em; margin:0; }}
+  p {{ margin:6px 0 18px; color:var(--muted); font-size:15px; overflow-wrap:anywhere; }}
+  button,input {{ width:100%; min-height:54px; font:inherit; border:0; border-radius:12px; }}
+  button {{ cursor:pointer; touch-action:manipulation; font-weight:700; color:#000; background:var(--signal); }}
+  button:active {{ opacity:.85; }}
+  button:disabled {{ background:var(--well); color:var(--muted); }}
+  :focus-visible {{ outline:2px solid white; outline-offset:3px; }}
+  #pinInput {{ color:white; background:var(--well); text-align:center; font-size:24px; letter-spacing:.28em; border:1px solid var(--rim); margin-bottom:12px; }}
+  #totals {{ margin-top:22px; font-size:22px; font-weight:650; letter-spacing:-.02em; }}
+  #status,#pinErr {{ margin:4px 0 0; }}
+  .item {{ border-top:1px solid var(--rim); padding-top:16px; margin-top:16px; font-size:14px; }}
+  .name {{ flex:1; min-width:0; font-weight:600; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }}
+  .size {{ color:var(--muted); }}
+  .result {{ overflow-wrap:anywhere; color:var(--signal); font-size:13px; }}
+  .err,.err .result {{ color:#ff7948; }}
+  .track {{ margin:9px 0 6px; height:7px; overflow:hidden; background:var(--well); border-radius:4px; }}
+  .bar {{ height:100%; width:0; background:var(--signal); }}
+  .err .bar {{ background:#ff581a; }}
 </style>
 </head>
 <body>
-  <h1>JustMoveIt</h1>
-  <p>Send files, PDFs, ZIPs, or media straight into your sorted Windows archive over local Wi-Fi.</p>
-
-  <div id="pinBox" class="card">
-    <p style="margin-bottom:10px;color:#111;font-weight:600;">Enter the 6-digit PIN shown on your PC</p>
-    <input id="pinInput" type="text" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="off">
-    <button class="btn" id="pinBtn">Unlock</button>
-    <p id="pinErr" class="err" style="margin:10px 0 0;"></p>
-  </div>
-
-  <div id="dropBox" class="card hidden">
-    <input id="fileInput" type="file" multiple class="hidden">
-    <button class="btn" id="pickBtn">Choose Files from iPhone</button>
-    <div id="progWrap" class="hidden">
-      <div class="bar-bg"><div id="bar" class="bar"></div></div>
-      <p id="status" style="margin:10px 0 0;font-size:13px;"></p>
-    </div>
-  </div>
-
-  <div id="list" class="card hidden"></div>
+  <header>JustMoveIt <span class="tag">WI-FI DROP</span></header>
+  <main>
+    <form id="pinBox">
+      <h1>Connect to your PC</h1>
+      <p><label for="pinInput">Enter the 6-digit PIN shown in Wi-Fi Files.</label></p>
+      <input id="pinInput" type="text" required inputmode="numeric" maxlength="6" pattern="[0-9]{{6}}" placeholder="000000" autocomplete="one-time-code">
+      <button id="pinBtn">Unlock</button>
+      <p id="pinErr" class="err" role="alert"></p>
+    </form>
+    <section id="dropBox" hidden>
+      <h1>Send to PC</h1>
+      <p>Choose photos, videos or files to send now. Keep this page open until they’re saved.</p>
+      <input id="fileInput" type="file" multiple hidden>
+      <button id="pickBtn">Choose files</button>
+      <div id="totals"></div>
+      <p id="status" role="status"></p>
+      <div id="list"></div>
+    </section>
+  </main>
 
 <script>
 let token = "{init_token}";
 const authed = {init_authed};
-const pinBox = document.getElementById('pinBox');
-const dropBox = document.getElementById('dropBox');
-const fileInput = document.getElementById('fileInput');
-const pickBtn = document.getElementById('pickBtn');
-const list = document.getElementById('list');
-const progWrap = document.getElementById('progWrap');
-const bar = document.getElementById('bar');
-const statusEl = document.getElementById('status');
+const byId = id => document.getElementById(id);
+const pinBox = byId('pinBox');
+const pickBtn = byId('pickBtn');
+const fileInput = byId('fileInput');
+const list = byId('list');
+const statusEl = byId('status');
 
 function showDrop() {{
-  pinBox.classList.add('hidden');
-  dropBox.classList.remove('hidden');
+  pinBox.hidden = true;
+  byId('dropBox').hidden = false;
 }}
 if (authed && token) showDrop();
 
-document.getElementById('pinBtn').onclick = async () => {{
-  const pin = document.getElementById('pinInput').value.trim();
-  const r = await fetch('/auth', {{ method: 'POST', body: pin }});
-  const j = await r.json();
-  if (j.ok) {{
-    token = j.token;
-    showDrop();
-  }} else {{
-    document.getElementById('pinErr').textContent = j.error || 'Wrong PIN';
+pinBox.onsubmit = async event => {{
+  event.preventDefault();
+  const button = byId('pinBtn');
+  const error = byId('pinErr');
+  button.disabled = true;
+  error.textContent = '';
+  try {{
+    const response = await fetch('/auth', {{method:'POST', body:byId('pinInput').value.trim()}});
+    const data = await response.json();
+    if (response.ok && data.ok && data.token) {{
+      token = data.token;
+      showDrop();
+    }} else {{
+      error.textContent = data.error || 'Check your PIN and try again.';
+    }}
+  }} catch {{
+    error.textContent = 'Can’t reach your PC. Check Wi-Fi and try again.';
+  }} finally {{
+    button.disabled = false;
   }}
 }};
 
-pickBtn.onclick = () => fileInput.click();
+function formatSize(bytes) {{
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) {{
+    bytes /= 1024;
+    i++;
+  }}
+  return bytes.toFixed(i ? 1 : 0) + ' ' + units[i];
+}}
 
+pickBtn.onclick = () => fileInput.click();
 fileInput.onchange = async () => {{
   const files = Array.from(fileInput.files || []);
-  if (!files.length) return;
-  progWrap.classList.remove('hidden');
-  list.classList.remove('hidden');
-  for (let i = 0; i < files.length; i++) {{
-    const f = files[i];
-    statusEl.textContent = `Sending ${{i+1}}/${{files.length}}: ${{f.name}}`;
-    bar.style.width = '0%';
+  if (!files.length || pickBtn.disabled) return;
+  pickBtn.disabled = true;
+  list.replaceChildren();
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  byId('totals').textContent = files.length + (files.length === 1 ? ' file' : ' files') + ' · ' + formatSize(total);
+  statusEl.className = '';
+  let saved = 0;
+  for (const [i, file] of files.entries()) {{
+    pickBtn.textContent = 'Sending ' + (i + 1) + ' of ' + files.length;
+    statusEl.textContent = saved + ' saved · ' + (i - saved) + ' failed';
     const row = document.createElement('div');
     row.className = 'item';
-    row.innerHTML = `<span class="name"></span><span>Sending...</span>`;
-    row.querySelector('.name').textContent = f.name;
+    row.innerHTML = '<div class="line"><span class="name"></span><span class="size"></span></div>' +
+      '<div class="track" role="progressbar"><div class="bar"></div></div><div class="result"></div>';
+    row.querySelector('.name').textContent = file.name;
+    row.querySelector('.size').textContent = formatSize(file.size);
+    const track = row.querySelector('.track');
+    const bar = row.querySelector('.bar');
+    const result = row.querySelector('.result');
+    track.setAttribute('aria-label', file.name);
     list.prepend(row);
+    function progress(pct) {{
+      track.setAttribute('aria-valuenow', pct);
+      bar.style.width = pct + '%';
+      result.textContent = pct === 100 ? 'Saving on PC…' : pct + '%';
+    }}
+    progress(0);
     try {{
-      const res = await uploadOne(f, pct => {{ bar.style.width = pct + '%'; }});
-      row.lastElementChild.className = 'ok';
-      row.lastElementChild.textContent = res.folder ? ('Saved → ' + res.folder) : 'Saved';
-    }} catch (e) {{
-      row.lastElementChild.className = 'err';
-      row.lastElementChild.textContent = e.message || 'Failed';
+      const response = await uploadOne(file, progress);
+      progress(100);
+      result.textContent = response.folder ? 'Saved to ' + response.folder : 'Saved';
+      saved++;
+    }} catch (error) {{
+      row.classList.add('err');
+      result.textContent = error.message || 'Upload failed';
     }}
   }}
-  statusEl.textContent = 'All done! Your files are sorted in your PC archive.';
-  bar.style.width = '100%';
+  const failed = files.length - saved;
+  statusEl.className = failed ? 'err' : '';
+  statusEl.textContent = saved + ' of ' + files.length + ' saved' + (failed ? ' · ' + failed + ' failed' : ' to your PC');
   fileInput.value = '';
+  pickBtn.disabled = false;
+  pickBtn.textContent = 'Choose more files';
 }};
 
 function uploadOne(file, onPct) {{
@@ -724,7 +772,7 @@ function uploadOne(file, onPct) {{
     xhr.setRequestHeader('X-Token', token);
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
     xhr.upload.onprogress = e => {{
-      if (e.lengthComputable) onPct(Math.round((e.loaded / e.total) * 100));
+      if (e.lengthComputable && e.total) onPct(Math.floor((e.loaded / e.total) * 100));
     }};
     xhr.onload = () => {{
       try {{
@@ -736,11 +784,12 @@ function uploadOne(file, onPct) {{
       }}
     }};
     xhr.onerror = () => reject(new Error('Network error'));
+    xhr.onabort = () => reject(new Error('Upload cancelled'));
     xhr.send(file);
   }});
 }}
 </script>
 </body>
-</html>"#
+</html>"##
     )
 }

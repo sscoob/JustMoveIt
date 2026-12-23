@@ -1177,7 +1177,8 @@ pub enum WorkerCommand {
 
 pub enum WorkerEvent {
     Scanning(ScanProgress),
-    ScanComplete(ScanResult),
+    // The UI must never start a transfer from a superseded filter or destination.
+    ScanComplete(Box<ScanResult>, AppConfig),
     ScanError(String),
     Progress(TransferProgress),
     TransferFinished(TransferSummary),
@@ -1267,6 +1268,8 @@ impl WorkerHandle {
                                 Vec<DeviceItem>,
                             )>| {
                 cancel.store(false, Ordering::Relaxed);
+                // A failed refresh must not let RecomputePlan reuse a stale device session.
+                *cache = None;
                 emit(WorkerEvent::Scanning(ScanProgress {
                     stage: "Looking for connected iPhone...".to_string(),
                     ..ScanProgress::default()
@@ -1278,7 +1281,7 @@ impl WorkerHandle {
                             *last_locked = false;
                             *cache = Some((Vec::new(), None, Vec::new()));
                             let empty = build_scan_result(Vec::new(), None, Vec::new(), cfg, manifest);
-                            emit(WorkerEvent::ScanComplete(empty));
+                            emit(WorkerEvent::ScanComplete(Box::new(empty), cfg.clone()));
                             return;
                         }
                         let chosen = preferred
@@ -1313,7 +1316,7 @@ impl WorkerHandle {
                                     cfg,
                                     manifest,
                                 );
-                                emit(WorkerEvent::ScanComplete(scan));
+                                emit(WorkerEvent::ScanComplete(Box::new(scan), cfg.clone()));
                             }
                             Err(e) => {
                                 if !cancel.load(Ordering::Relaxed) {
@@ -1399,7 +1402,7 @@ impl WorkerHandle {
                                         &active_config,
                                         &manifest,
                                     );
-                                    emit(WorkerEvent::ScanComplete(scan));
+                                    emit(WorkerEvent::ScanComplete(Box::new(scan), active_config.clone()));
                                 } else {
                                     run_scan(
                                         &mut backend,
@@ -1454,7 +1457,7 @@ impl WorkerHandle {
                                         &active_config,
                                         &manifest,
                                     );
-                                    emit(WorkerEvent::ScanComplete(scan));
+                                    emit(WorkerEvent::ScanComplete(Box::new(scan), active_config.clone()));
                                 } else {
                                     run_scan(
                                         &mut backend,
