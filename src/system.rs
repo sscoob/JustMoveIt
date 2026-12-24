@@ -73,3 +73,48 @@ pub fn play_done_chime() {
         let _ = MessageBeep(MB_ICONASTERISK);
     }
 }
+
+/// Prompts Windows UAC once (only when the user explicitly clicks the Firewall helper button)
+/// to allow inbound Private-network Wi-Fi Drop traffic for the current `JustMoveIt.exe`.
+#[cfg(windows)]
+pub fn allow_wifi_drop_firewall() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not locate JustMoveIt.exe: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+    let rule_name = "JustMoveIt Wi-Fi Drop";
+    let cmd_args = format!(
+        r#"/c netsh advfirewall firewall delete rule name="{rule_name}" >nul 2>&1 & netsh advfirewall firewall add rule name="{rule_name}" dir=in action=allow program="{exe_str}" enable=yes profile=private"#
+    );
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
+    let params: Vec<u16> = std::ffi::OsStr::new(&cmd_args)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err("Windows Firewall prompt was cancelled or blocked.".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn allow_wifi_drop_firewall() -> Result<(), String> {
+    Err("Windows Firewall helper is only available on Windows.".to_string())
+}

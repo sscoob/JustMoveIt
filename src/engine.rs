@@ -270,13 +270,23 @@ pub fn resolve_unique_or_identical(
     expected_size: u64,
     expected_hash: &str,
 ) -> Result<DestResolution, String> {
+    let mut buf = vec![0u8; IO_BUF_SIZE];
+    resolve_unique_or_identical_with_buf(desired, expected_size, expected_hash, &mut buf)
+}
+
+pub fn resolve_unique_or_identical_with_buf(
+    desired: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+    buf: &mut [u8],
+) -> Result<DestResolution, String> {
     if !desired.exists() {
         return Ok(DestResolution::WriteTo(desired.to_path_buf()));
     }
 
     if let Ok(meta) = fs::metadata(desired) {
         if meta.len() == expected_size {
-            if let Ok((_, existing_hash)) = sha256_file(desired) {
+            if let Ok((_, existing_hash)) = sha256_file_with_buf(desired, buf) {
                 if existing_hash == expected_hash {
                     return Ok(DestResolution::AlreadyIdentical(desired.to_path_buf()));
                 }
@@ -302,7 +312,7 @@ pub fn resolve_unique_or_identical(
         }
         if let Ok(meta) = fs::metadata(&candidate) {
             if meta.len() == expected_size {
-                if let Ok((_, h)) = sha256_file(&candidate) {
+                if let Ok((_, h)) = sha256_file_with_buf(&candidate, buf) {
                     if h == expected_hash {
                         return Ok(DestResolution::AlreadyIdentical(candidate));
                     }
@@ -315,6 +325,26 @@ pub fn resolve_unique_or_identical(
         "Too many filename collisions for {}",
         desired.display()
     ))
+}
+
+/// Removes orphaned `.jmi-part` temp files left in `.jmi-staging` by a previously killed run.
+pub fn cleanup_stale_staging_parts(staging_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".jmi-part"))
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub fn build_scan_result(
@@ -567,6 +597,7 @@ pub fn execute_transfer(
     // Staging folder right inside destination drive so final rename is instant & atomic (same volume)
     let staging_dir = cfg.destination_dir.join(".jmi-staging");
     let _ = fs::create_dir_all(&staging_dir);
+    let _ = cleanup_stale_staging_parts(&staging_dir);
 
     // Dedicated background verifier thread: extracts EXIF/MP4 date, atomically moves into sorted folder,
     // and runs full disk readback SHA-256 verification CONCURRENTLY while USB reads the next file!
@@ -618,10 +649,11 @@ pub fn execute_transfer(
 
             let mut copied_new = false;
             let mut skipped_identical = false;
-            let final_path = match resolve_unique_or_identical(
+            let final_path = match resolve_unique_or_identical_with_buf(
                 &desired_path,
                 job.written_bytes,
                 &job.expected_sha,
+                &mut read_buf,
             ) {
                 Ok(DestResolution::WriteTo(target)) => {
                     if let Err(e) = fs::rename(&job.part_path, &target) {

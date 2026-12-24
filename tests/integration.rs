@@ -642,13 +642,34 @@ fn wifi_drop_server_sorts_into_archive_timeline_with_pin_auth() {
         WifiEvent::Error(e) => panic!("unexpected wifi error: {e}"),
     }
 
-    // Second upload gets collision-safe _2 name
+    // Identical re-upload deduplicates cleanly without creating a _2 copy
     let upload_resp2 = send_http(&raw);
     assert!(upload_resp2.starts_with("HTTP/1.1 200"));
     let evt2 = srv.rx.recv_timeout(Duration::from_secs(2)).unwrap();
     match evt2 {
         WifiEvent::FileReceived(rf) => {
+            assert_eq!(rf.name, "Report Final.pdf");
+            assert!(rf.duplicate);
+        }
+        WifiEvent::Error(e) => panic!("unexpected wifi error: {e}"),
+    }
+
+    // Different content with the same filename gets collision-safe _2 name
+    let body2 = b"updated report bytes v2!";
+    let upload_req3 = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Token: {}\r\nX-Filename: ..%2F..%2FReport%20Final.pdf\r\nContent-Length: {}\r\n\r\n",
+        srv.info.token,
+        body2.len()
+    );
+    let mut raw3 = upload_req3.into_bytes();
+    raw3.extend_from_slice(body2);
+    let upload_resp3 = send_http(&raw3);
+    assert!(upload_resp3.starts_with("HTTP/1.1 200"));
+    let evt3 = srv.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    match evt3 {
+        WifiEvent::FileReceived(rf) => {
             assert_eq!(rf.name, "Report Final_2.pdf");
+            assert!(!rf.duplicate);
         }
         WifiEvent::Error(e) => panic!("unexpected wifi error: {e}"),
     }
@@ -849,4 +870,91 @@ fn pipelined_batch_move_transfers_60_items_across_delete_batch_boundary() {
             .join(format!("Photos/24_December, 2025/IMG_{i:04}.HEIC"))
             .exists());
     }
+}
+
+#[test]
+fn wifi_drop_deduplicates_identical_reuploads_and_renames_different_content() {
+    use justmoveit::wifi_drop::{WifiDropServer, WifiEvent};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("archive");
+    let data = tmp.path().join("appdata");
+
+    let mut srv = WifiDropServer::start_on_addr(
+        "127.0.0.1",
+        Some(0),
+        dest.clone(),
+        data.clone(),
+        FolderLayout::ByType,
+        2024,
+        None,
+    )
+    .unwrap();
+    let port = srv.info.port;
+    let token = srv.info.token.clone();
+
+    let upload = |name: &str, body: &[u8]| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let req = format!(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Token: {token}\r\nX-Filename: {name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. First upload succeeds with duplicate: false
+    let r1 = upload("receipt.pdf", b"exact-pdf-bytes-v1");
+    assert!(r1.contains("200 OK"), "r1={r1}");
+    assert!(r1.contains(r#""duplicate":false"#), "r1={r1}");
+    assert!(dest.join("Files/receipt.pdf").exists());
+
+    // 2. Identical re-upload is deduplicated with duplicate: true and does NOT create receipt_2.pdf
+    let r2 = upload("receipt.pdf", b"exact-pdf-bytes-v1");
+    assert!(r2.contains("200 OK"), "r2={r2}");
+    assert!(r2.contains(r#""duplicate":true"#), "r2={r2}");
+    assert!(!dest.join("Files/receipt_2.pdf").exists());
+
+    // 3. Different content with same name creates receipt_2.pdf safely with duplicate: false
+    let r3 = upload("receipt.pdf", b"different-pdf-bytes-v2");
+    assert!(r3.contains("200 OK"), "r3={r3}");
+    assert!(r3.contains(r#""duplicate":false"#), "r3={r3}");
+    assert!(dest.join("Files/receipt_2.pdf").exists());
+
+    // Verify events and that activity log only recorded the 2 non-duplicate uploads
+    let mut dup_flags = Vec::new();
+    for _ in 0..3 {
+        if let Ok(WifiEvent::FileReceived(f)) = srv.rx.recv_timeout(std::time::Duration::from_secs(2))
+        {
+            dup_flags.push(f.duplicate);
+        }
+    }
+    assert_eq!(dup_flags, vec![false, true, false]);
+
+    let manifest = SyncManifest::load(&data);
+    assert_eq!(manifest.activities().len(), 2);
+    srv.stop();
+}
+
+#[test]
+fn stale_staging_parts_are_cleaned_up_without_touching_real_files() {
+    use justmoveit::engine::cleanup_stale_staging_parts;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join(".jmi-staging");
+    write_bytes(&staging.join(".IMG_1234.0.jmi-part"), b"orphan");
+    write_bytes(&staging.join(".VID_9999.1.jmi-part"), b"orphan2");
+    write_bytes(&staging.join("keep_me.txt"), b"not-a-part");
+
+    let removed = cleanup_stale_staging_parts(&staging);
+    assert_eq!(removed, 2);
+    assert!(!staging.join(".IMG_1234.0.jmi-part").exists());
+    assert!(!staging.join(".VID_9999.1.jmi-part").exists());
+    assert!(staging.join("keep_me.txt").exists());
 }

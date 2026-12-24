@@ -181,6 +181,25 @@ impl SyncManifest {
         self.unflushed_writes = 0;
     }
 
+    pub fn append_activity(data_dir: &Path, record: &ActivityRecord) -> Result<(), String> {
+        let activity_path = data_dir.join("activity.jsonl");
+        if let Some(parent) = activity_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create activity directory: {e}"))?;
+        }
+        let line = serde_json::to_string(record)
+            .map_err(|e| format!("Failed to encode activity record: {e}"))?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&activity_path)
+            .map_err(|e| format!("Failed to open activity log: {e}"))?;
+        writeln!(f, "{line}").map_err(|e| format!("Failed to write activity log: {e}"))?;
+        f.flush()
+            .map_err(|e| format!("Failed to flush activity log: {e}"))?;
+        Ok(())
+    }
+
     pub fn record_activity(&mut self, record: ActivityRecord) -> Result<(), String> {
         if let Some(parent) = self.activity_path.parent() {
             fs::create_dir_all(parent)

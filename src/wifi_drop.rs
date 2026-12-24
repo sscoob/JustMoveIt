@@ -1,11 +1,12 @@
 use crate::archive::{extract_media_date, ArchiveIndex};
+use crate::engine::{resolve_unique_or_identical, DestResolution};
 use crate::manifest::SyncManifest;
 use crate::model::{sanitize_filename, ActivityRecord, FolderLayout, MediaKind};
 use chrono::{Datelike, Local, Utc};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::{self, File, FileTimes};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct WifiDropInfo {
@@ -22,6 +23,7 @@ pub struct WifiDropInfo {
     pub pin: String,
     pub token: String,
     pub port: u16,
+    pub lan_ip_detected: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,7 @@ pub struct ReceivedFile {
     pub saved_path: PathBuf,
     pub relative_folder: String,
     pub received_at: chrono::DateTime<Utc>,
+    pub duplicate: bool,
 }
 
 pub enum WifiEvent {
@@ -83,10 +86,12 @@ impl WifiDropServer {
             .map_err(|e| format!("Failed reading local address: {e}"))?
             .port();
 
-        let lan_ip = if bind_ip == "127.0.0.1" {
-            "127.0.0.1".to_string()
+        let (lan_ip, lan_ip_detected) = if bind_ip == "127.0.0.1" {
+            ("127.0.0.1".to_string(), true)
+        } else if let Some(ip) = detect_lan_ip() {
+            (ip, true)
         } else {
-            detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string())
+            ("127.0.0.1".to_string(), false)
         };
 
         let mut rng = rand::thread_rng();
@@ -103,6 +108,7 @@ impl WifiDropServer {
             pin: pin.clone(),
             token: token.clone(),
             port,
+            lan_ip_detected,
         };
 
         let (tx, rx) = mpsc::channel::<WifiEvent>();
@@ -418,7 +424,7 @@ fn handle_client(
                 return Ok(());
             }
             drop(out);
-            let _sha = hex::encode(hasher.finalize());
+            let sha = hex::encode(hasher.finalize());
 
             // Determine exact sorted folder using file type + EXIF/MP4 capture date (or today if plain doc)
             let now = Utc::now();
@@ -453,22 +459,45 @@ fn handle_client(
                 return Ok(());
             }
 
-            let mut final_path = unique_dest_path(&folder.join(&safe_name));
-            let mut renamed = false;
+            let desired_path = folder.join(&safe_name);
+            let mut duplicate = false;
+            let mut final_path = desired_path.clone();
+            let mut finalized = false;
             let mut last_err = String::new();
+
             for _ in 0..5 {
-                match fs::rename(&part_path, &final_path) {
-                    Ok(()) => {
-                        renamed = true;
+                match resolve_unique_or_identical(&desired_path, total_written, &sha) {
+                    Ok(DestResolution::AlreadyIdentical(existing)) => {
+                        let _ = fs::remove_file(&part_path);
+                        final_path = existing;
+                        duplicate = true;
+                        finalized = true;
                         break;
                     }
+                    Ok(DestResolution::WriteTo(target)) => match fs::rename(&part_path, &target) {
+                        Ok(()) => {
+                            let secs = file_dt.timestamp().max(0) as u64;
+                            if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+                                if let Ok(f) = fs::OpenOptions::new().write(true).open(&target) {
+                                    let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+                                }
+                            }
+                            final_path = target;
+                            finalized = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e.to_string();
+                        }
+                    },
                     Err(e) => {
-                        last_err = e.to_string();
-                        final_path = unique_dest_path(&folder.join(&safe_name));
+                        last_err = e;
+                        break;
                     }
                 }
             }
-            if !renamed {
+
+            if !finalized {
                 let _ = fs::remove_file(&part_path);
                 let msg = format!(
                     r#"{{"ok":false,"error":"Finalize failed: {}"}}"#,
@@ -479,17 +508,21 @@ fn handle_client(
             }
             let _ = fs::remove_dir(&staging);
 
-            let mut manifest = SyncManifest::load(data_dir);
-            let _ = manifest.record_activity(ActivityRecord {
-                timestamp: now,
-                source: "iPhone (Wi-Fi Files)".to_string(),
-                action: format!("Sorted into {rel_folder}"),
-                item_count: 1,
-                bytes_moved: total_written,
-                bytes_freed: 0,
-                destination: folder.to_string_lossy().to_string(),
-                warnings: 0,
-            });
+            if !duplicate {
+                let _ = SyncManifest::append_activity(
+                    data_dir,
+                    &ActivityRecord {
+                        timestamp: now,
+                        source: "iPhone (Wi-Fi Files)".to_string(),
+                        action: format!("Sorted into {rel_folder}"),
+                        item_count: 1,
+                        bytes_moved: total_written,
+                        bytes_freed: 0,
+                        destination: folder.to_string_lossy().to_string(),
+                        warnings: 0,
+                    },
+                );
+            }
 
             let saved_name = final_path
                 .file_name()
@@ -503,16 +536,18 @@ fn handle_client(
                 saved_path: final_path,
                 relative_folder: rel_folder.clone(),
                 received_at: now,
+                duplicate,
             }));
             if let Some(ctx) = repaint_ctx {
                 ctx.request_repaint();
             }
 
             let resp = format!(
-                r#"{{"ok":true,"name":"{}","folder":"{}","size":{}}}"#,
+                r#"{{"ok":true,"name":"{}","folder":"{}","size":{},"duplicate":{}}}"#,
                 escape_json(&saved_name),
                 escape_json(&rel_folder),
-                total_written
+                total_written,
+                duplicate
             );
             send_response(&mut write_stream, 200, "application/json", resp.as_bytes());
         }
@@ -522,29 +557,6 @@ fn handle_client(
     }
 
     Ok(())
-}
-
-fn unique_dest_path(desired: &Path) -> PathBuf {
-    if !desired.exists() {
-        return desired.to_path_buf();
-    }
-    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
-    let stem = desired
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let ext = desired.extension().and_then(|s| s.to_str());
-    for n in 2..=9999u32 {
-        let name = match ext {
-            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
-            _ => format!("{stem}_{n}"),
-        };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    desired.to_path_buf()
 }
 
 fn send_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
@@ -750,7 +762,9 @@ fileInput.onchange = async () => {{
     try {{
       const response = await uploadOne(file, progress);
       progress(100);
-      result.textContent = response.folder ? 'Saved to ' + response.folder : 'Saved';
+      result.textContent = response.duplicate
+        ? (response.folder ? 'Already saved in ' + response.folder : 'Already saved')
+        : (response.folder ? 'Saved to ' + response.folder : 'Saved');
       saved++;
     }} catch (error) {{
       row.classList.add('err');

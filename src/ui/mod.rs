@@ -12,6 +12,7 @@ use crate::model::{
 use crate::organizer::{
     execute_local_organize, scan_local_folder_with_progress, LocalOrganizePlan,
 };
+use crate::system::allow_wifi_drop_firewall;
 use crate::wifi_drop::{ReceivedFile, WifiDropServer, WifiEvent};
 use chrono::{Datelike, Local};
 use eframe::egui::{
@@ -120,8 +121,9 @@ pub struct JustMoveItApp {
     pc_summary: Option<TransferSummary>,
     pc_cancel: Arc<AtomicBool>,
     pc_rx: Option<Receiver<LocalOrgEvent>>,
-    // Settings UI state
+    // Settings & Activity UI state
     confirm_reset: bool,
+    show_all_activity: bool,
     install_status_msg: Option<String>,
     precreate_status_msg: Option<String>,
     toast: Option<Toast>,
@@ -188,6 +190,7 @@ impl JustMoveItApp {
             pc_cancel: Arc::new(AtomicBool::new(false)),
             pc_rx: None,
             confirm_reset: false,
+            show_all_activity: false,
             install_status_msg: None,
             precreate_status_msg: None,
             toast: None,
@@ -1604,12 +1607,32 @@ impl JustMoveItApp {
                                     .color(pal.accent),
                             );
                             ui.add_space(8.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if hardware_button(ui, "Copy Direct Link", pal, 30.0) {
                                     ctx.copy_text(info.url.clone());
                                     self.notify(ctx, "Wi-Fi link copied", false);
                                 }
+                                if hardware_button(ui, "Allow in Windows Firewall", pal, 30.0) {
+                                    match allow_wifi_drop_firewall() {
+                                        Ok(()) => self.notify(
+                                            ctx,
+                                            "Private-network firewall rule added",
+                                            false,
+                                        ),
+                                        Err(e) => self.notify(ctx, e, true),
+                                    }
+                                }
                             });
+                            if !info.lan_ip_detected {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(
+                                        "No Wi-Fi/LAN IP detected (showing 127.0.0.1). Connect PC and iPhone to the same Wi-Fi, then restart Wi-Fi Drop.",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.orange),
+                                );
+                            }
                         });
                     });
                 });
@@ -1618,26 +1641,35 @@ impl JustMoveItApp {
 
         if !self.wifi_received.is_empty() {
             ui.add_space(12.0);
+            let mut clear_received = false;
             oled_card(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                card_header(
-                    ui,
-                    pal,
-                    Some(pal.accent),
-                    "Received This Session",
-                    Some((&format!("{} FILES", self.wifi_received.len()), pal.accent)),
-                );
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        card_header(
+                            ui,
+                            pal,
+                            Some(pal.accent),
+                            "Received This Session",
+                            Some((&format!("{} FILES", self.wifi_received.len()), pal.accent)),
+                        );
+                    });
+                });
                 ui.add_space(8.0);
                 for f in &self.wifi_received {
-                    inset_panel(pal).show(ui, |ui| {
+                    let row = inset_panel(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("Open ↗").size(11.5).color(pal.accent));
                                 ui.label(
                                     RichText::new(format_bytes(f.size))
                                         .size(12.0)
                                         .color(pal.muted),
                                 );
+                                if f.duplicate {
+                                    pill_tag(ui, "ALREADY SAVED", pal.muted, pal);
+                                }
                                 pill_tag(ui, &f.relative_folder, pal.accent, pal);
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.add(
@@ -1653,9 +1685,28 @@ impl JustMoveItApp {
                             });
                         });
                     });
+                    if let Some(dir) = f.saved_path.parent() {
+                        let click = ui
+                            .interact(
+                                row.response.rect,
+                                row.response.id.with("wifi_open"),
+                                Sense::click(),
+                            )
+                            .on_hover_text(dir.display().to_string());
+                        if tactile(click, pal.accent, 12, ui) {
+                            open_folder_in_explorer(dir);
+                        }
+                    }
                     ui.add_space(6.0);
                 }
+                ui.add_space(2.0);
+                if hardware_button(ui, "Clear Session List", pal, 28.0) {
+                    clear_received = true;
+                }
             });
+            if clear_received {
+                self.wifi_received.clear();
+            }
         }
     }
 
@@ -1916,8 +1967,15 @@ impl JustMoveItApp {
                         .color(pal.muted),
                 );
             } else {
-                for rec in self.activities.iter().rev().take(30) {
-                    inset_panel(pal).show(ui, |ui| {
+                let limit = if self.show_all_activity {
+                    self.activities.len()
+                } else {
+                    30
+                };
+                for rec in self.activities.iter().rev().take(limit) {
+                    let dest_path = Path::new(&rec.destination);
+                    let can_open = !rec.destination.is_empty() && dest_path.is_dir();
+                    let row = inset_panel(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
@@ -1954,6 +2012,12 @@ impl JustMoveItApp {
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if can_open {
+                                    ui.label(
+                                        RichText::new("Open ↗").size(11.5).color(pal.accent),
+                                    );
+                                    ui.add_space(8.0);
+                                }
                                 let local_t = rec.timestamp.with_timezone(&Local);
                                 ui.label(
                                     RichText::new(local_t.format("%b %d, %H:%M").to_string())
@@ -1963,7 +2027,29 @@ impl JustMoveItApp {
                             });
                         });
                     });
+                    if can_open {
+                        let click = ui
+                            .interact(
+                                row.response.rect,
+                                row.response.id.with("act_open"),
+                                Sense::click(),
+                            )
+                            .on_hover_text(&rec.destination);
+                        if tactile(click, pal.accent, 12, ui) {
+                            open_folder_in_explorer(dest_path);
+                        }
+                    }
                     ui.add_space(6.0);
+                }
+                if self.activities.len() > 30 {
+                    let lbl = if self.show_all_activity {
+                        "Show recent 30 runs".to_string()
+                    } else {
+                        format!("Show all {} runs", self.activities.len())
+                    };
+                    if hardware_button(ui, &lbl, pal, 28.0) {
+                        self.show_all_activity = !self.show_all_activity;
+                    }
                 }
             }
         });

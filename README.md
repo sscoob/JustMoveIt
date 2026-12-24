@@ -25,7 +25,7 @@ Grab the latest release from **[GitHub Releases](https://github.com/sscoob/JustM
 
 | Option | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.4.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
+| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.5.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
 | **Portable Single Exe** | `JustMoveIt.exe` (~3.7 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
 
 ---
@@ -48,7 +48,7 @@ JustMoveIt talks directly to your plugged-in iPhone using native **Windows Porta
 - **Live Progress Bars & Throughput Sparkline**: Determinate folder-by-folder progress bar with live item/GB counters and **Cancel** during USB iPhone scanning, plus tall ruler-ticked progress bars with a 40-sample live `MB/s` sparkline, `ETA`, `Verified`, and `Freed` telemetry.
 - **Comfort & Power UX**: Above-the-fold `900×720` dashboard layout, keyboard shortcuts (`F5`/`Ctrl+R`, `Ctrl+1..5`, `Esc`), auto-fading toast notifications, drag-and-drop folders onto **Organize PC**, instant folder-preview search & Explorer quick-open, matching OLED mobile Wi-Fi upload page, and 0% idle CPU.
 - **Smart & Custom Filters (Instant <10ms Preview)**: Presets (`All new items`, `Keep this month`, `Older than 30d`, `Older than 90d`) + **`Custom`** (`Older than N days`, `Before date`, `Date range`, `Any date`, `Min file size MB`, and instant `Photos / Videos / Files` toggles).
-- **Wi-Fi Files Drop & Organize PC Folder**: Built-in local PIN + QR server for iOS **Files** app documents (zero iPhone app) + instant same-volume PC folder auto-organizer.
+- **Wi-Fi Files Drop & Organize PC Folder**: Built-in local PIN + QR server for iOS **Files** app documents (zero iPhone app) with SHA-256 duplicate detection, EXIF capture timestamp preservation, and one-click Private-network Windows Firewall setup + instant same-volume PC folder auto-organizer.
 
 ---
 
