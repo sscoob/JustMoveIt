@@ -958,3 +958,45 @@ fn stale_staging_parts_are_cleaned_up_without_touching_real_files() {
     assert!(!staging.join(".VID_9999.1.jmi-part").exists());
     assert!(staging.join("keep_me.txt").exists());
 }
+
+#[test]
+fn local_pc_move_prunes_empty_nested_subdirs_and_keeps_root_and_nonempty_dirs() {
+    use justmoveit::organizer::{execute_local_organize, scan_local_folder};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let messy = tmp.path().join("messy_dump");
+    let dest = tmp.path().join("archive");
+    let data = tmp.path().join("appdata");
+
+    write_bytes_with_local_date(&messy.join("nested/100APPLE/IMG_01.JPG"), b"photo-1", 2025, 11, 5);
+    write_bytes_with_local_date(&messy.join("keep_dir/IMG_02.JPG"), b"photo-2", 2025, 11, 6);
+    // Hidden file skipped by organizer keeps `keep_dir` non-empty
+    write_bytes(&messy.join("keep_dir/.keep"), b"keep");
+
+    let cfg = AppConfig {
+        destination_dir: dest.clone(),
+        folder_layout: FolderLayout::ArchiveTimeline,
+        archive_start_year: 2024,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let plan = scan_local_folder(&messy, &cfg).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    assert!(plan.dest_free_bytes.is_some());
+
+    let cancel = AtomicBool::new(false);
+    let summary = execute_local_organize(&plan, true, &cfg, &data, &cancel, |_| {});
+    assert_eq!(summary.failed_count, 0);
+    assert_eq!(summary.deleted_count, 2);
+
+    // Root source dir remains; emptied nested dirs are pruned; non-empty dir stays
+    assert!(messy.exists());
+    assert!(!messy.join("nested/100APPLE").exists());
+    assert!(!messy.join("nested").exists());
+    assert!(messy.join("keep_dir/.keep").exists());
+
+    // Activity logged via append_activity
+    let manifest = SyncManifest::load(&data);
+    assert_eq!(manifest.activities().len(), 1);
+}

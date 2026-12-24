@@ -1477,7 +1477,9 @@ impl JustMoveItApp {
         // 4. COMPLETION SUMMARY BANNER (shown right after transfer)
         if let Some(summary) = &self.last_summary {
             ui.add_space(8.0);
-            render_summary_banner(ui, summary, pal);
+            if render_summary_banner(ui, summary, pal) {
+                self.last_summary = None;
+            }
         }
 
         // 5. LIVE CHRONOLOGICAL SORTING PREVIEW WIDGET
@@ -1839,7 +1841,9 @@ impl JustMoveItApp {
 
         if let Some(summary) = &self.pc_summary {
             ui.add_space(12.0);
-            render_summary_banner(ui, summary, pal);
+            if render_summary_banner(ui, summary, pal) {
+                self.pc_summary = None;
+            }
         }
 
         let mut organize = None;
@@ -1872,6 +1876,21 @@ impl JustMoveItApp {
                                 .color(pal.muted),
                         );
                     } else {
+                        if let Some(free) = plan.dest_free_bytes {
+                            if plan.total_bytes.saturating_add(256 * 1024 * 1024) > free {
+                                alert_banner(
+                                    ui,
+                                    &format!(
+                                        "Low free space on destination drive: {} free, {} selected. Same-drive Move & Sort needs no extra space; Copy & Sort requires free space.",
+                                        format_bytes(free),
+                                        format_bytes(plan.total_bytes)
+                                    ),
+                                    pal.orange_soft,
+                                    pal.orange,
+                                );
+                                ui.add_space(8.0);
+                            }
+                        }
                         render_folder_plan_rows(ui, &plan.folder_plan, &mut self.pc_preview, pal);
 
                         ui.add_space(12.0);
@@ -2563,13 +2582,15 @@ fn render_folder_plan_rows(
     }
 }
 
-fn render_summary_banner(ui: &mut Ui, summary: &TransferSummary, pal: &Palette) {
+/// Returns `true` if the user clicked Dismiss.
+fn render_summary_banner(ui: &mut Ui, summary: &TransferSummary, pal: &Palette) -> bool {
     let has_issues = summary.failed_count > 0 || summary.delete_failed_count > 0;
     let accent = if summary.cancelled || has_issues {
         pal.orange
     } else {
         pal.accent
     };
+    let mut dismissed = false;
 
     oled_card(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -2598,6 +2619,9 @@ fn render_summary_banner(ui: &mut Ui, summary: &TransferSummary, pal: &Palette) 
                 .color(pal.ink),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if hardware_button(ui, "Dismiss", pal, 28.0) {
+                    dismissed = true;
+                }
                 if hardware_button(ui, "Open Archive", pal, 28.0) {
                     open_folder_in_explorer(&summary.destination);
                 }
@@ -2622,6 +2646,7 @@ fn render_summary_banner(ui: &mut Ui, summary: &TransferSummary, pal: &Palette) 
             }
         }
     });
+    dismissed
 }
 
 fn format_count(n: usize) -> String {

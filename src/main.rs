@@ -15,7 +15,14 @@ fn main() {
     if args.iter().any(|a| {
         matches!(
             a.as_str(),
-            "--version" | "-v" | "--diagnose" | "--sync-now" | "--install" | "--uninstall"
+            "--help"
+                | "-h"
+                | "--version"
+                | "-v"
+                | "--diagnose"
+                | "--sync-now"
+                | "--install"
+                | "--uninstall"
         )
     }) {
         unsafe {
@@ -34,6 +41,26 @@ fn main() {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "JustMoveIt {} — One-click Windows 11 iPhone backup, sort & cleanup\n\n\
+                     Usage: JustMoveIt.exe [OPTIONS]\n\n\
+                     Options:\n\
+                       -h, --help                 Show this help message\n\
+                       -v, --version              Print version\n\
+                           --install              Install per-user Start Menu shortcut\n\
+                           --uninstall            Remove per-user Start Menu shortcut & registry entry\n\
+                           --diagnose             Print connected WPD iPhone & archive diagnostics\n\
+                           --sync-now             Run a headless USB transfer using saved settings\n\
+                           --tab <name>           Open tab (usb, wifi, organize, activity, settings)\n\
+                           --start-wifi           Auto-start Wi-Fi Files Drop server on launch\n\
+                           --pc-source <dir>      Preload a PC folder in Organize PC\n\
+                           --mock-device <dir>    Simulate an iPhone from a local folder\n\
+                           --data-dir <dir>       Override app config/manifest directory",
+                    install::APP_VERSION
+                );
+                return;
+            }
             "--version" | "-v" => {
                 println!("JustMoveIt {}", install::APP_VERSION);
                 return;

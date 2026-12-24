@@ -25,7 +25,7 @@ Grab the latest release from **[GitHub Releases](https://github.com/sscoob/JustM
 
 | Option | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.5.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
+| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.6.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
 | **Portable Single Exe** | `JustMoveIt.exe` (~3.7 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
 
 ---
@@ -77,7 +77,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
 ### Useful CLI Flags
-- `JustMoveIt.exe --version` — print version
+- `JustMoveIt.exe --help` / `--version` — print CLI usage or version
 - `JustMoveIt.exe --install` / `--uninstall` — per-user Start Menu + Uninstall registry setup
 - `JustMoveIt.exe --mock-device <folder>` — test UI against a local folder instead of a physical iPhone
 - `JustMoveIt.exe --diagnose` — print connected WPD device & archive diagnostic summary

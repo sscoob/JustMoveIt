@@ -2,14 +2,14 @@ use crate::archive::{extract_media_date, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::engine::{
     build_sidecar_pair_map, effective_category_and_date, item_enabled, resolve_item_destination,
-    resolve_unique_or_identical, sha256_file_with_buf, DestResolution, SpeedMeter,
+    resolve_unique_or_identical_with_buf, sha256_file_with_buf, DestResolution, SpeedMeter,
 };
 use crate::manifest::SyncManifest;
 use crate::model::{
-    ActivityRecord, DeviceItem, FolderPlanEntry, MediaKind, ScanProgress, TransferMode,
-    TransferProgress, TransferSummary,
+    format_bytes, ActivityRecord, DeviceItem, FolderPlanEntry, MediaKind, ScanProgress,
+    TransferMode, TransferProgress, TransferSummary,
 };
-use crate::system::{play_done_chime, KeepAwakeGuard};
+use crate::system::{free_disk_space_bytes, play_done_chime, KeepAwakeGuard};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, FileTimes};
@@ -34,6 +34,7 @@ pub struct LocalOrganizePlan {
     pub folder_plan: Vec<FolderPlanEntry>,
     pub new_folders_count: usize,
     pub total_bytes: u64,
+    pub dest_free_bytes: Option<u64>,
     pub photo_count: usize,
     pub video_count: usize,
     pub file_count: usize,
@@ -103,6 +104,7 @@ pub fn scan_local_folder_with_progress(
 
     let mut plan = LocalOrganizePlan {
         source_dir: source_dir.to_path_buf(),
+        dest_free_bytes: free_disk_space_bytes(&cfg.destination_dir),
         ..LocalOrganizePlan::default()
     };
     let mut folder_map: BTreeMap<String, FolderPlanEntry> = BTreeMap::new();
@@ -331,7 +333,25 @@ pub fn execute_local_organize(
         finished_at: Utc::now(),
     };
 
+    const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+    let same_drive = same_volume_prefix(&plan.source_dir, &cfg.destination_dir);
+    if !move_files || !same_drive {
+        if let Some(free) = free_disk_space_bytes(&cfg.destination_dir) {
+            if total_bytes > 0 && total_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free {
+                summary.failed_count = total_items;
+                summary.issues.push(format!(
+                    "Not enough free space on destination drive ({} free, {} required + 256 MB safety buffer).",
+                    format_bytes(free),
+                    format_bytes(total_bytes)
+                ));
+                summary.finished_at = Utc::now();
+                return summary;
+            }
+        }
+    }
+
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut touched_source_dirs: HashSet<PathBuf> = HashSet::new();
     let mut bytes_done = 0u64;
 
     for (idx, item) in plan.items.iter().enumerate() {
@@ -380,15 +400,29 @@ pub fn execute_local_organize(
         };
 
         let mut moved_in_place = false;
-        let target_path = match resolve_unique_or_identical(&item.planned_dest, src_size, &src_sha) {
+        let target_path = match resolve_unique_or_identical_with_buf(
+            &item.planned_dest,
+            src_size,
+            &src_sha,
+            &mut io_buf,
+        ) {
             Ok(DestResolution::WriteTo(dest)) => {
                 // Fast path: when moving on the same volume, atomic rename is instant with zero disk duplication
                 if move_files && fs::rename(&item.source_path, &dest).is_ok() {
+                    let secs = item.device_item.created_at.timestamp().max(0) as u64;
+                    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+                        }
+                    }
                     moved_in_place = true;
                     summary.copied_count += 1;
                     summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
                     summary.deleted_count += 1;
                     summary.bytes_freed = summary.bytes_freed.saturating_add(src_size);
+                    if let Some(p) = item.source_path.parent() {
+                        touched_source_dirs.insert(p.to_path_buf());
+                    }
                     dest
                 } else {
                     let part = parent.join(format!(
@@ -465,6 +499,9 @@ pub fn execute_local_organize(
                 Ok(()) => {
                     summary.deleted_count += 1;
                     summary.bytes_freed = summary.bytes_freed.saturating_add(src_size);
+                    if let Some(p) = item.source_path.parent() {
+                        touched_source_dirs.insert(p.to_path_buf());
+                    }
                 }
                 Err(e) => {
                     summary.delete_failed_count += 1;
@@ -477,36 +514,73 @@ pub fn execute_local_organize(
         }
     }
 
+    if move_files && !summary.cancelled {
+        prune_empty_source_subdirs(&plan.source_dir, &touched_source_dirs);
+    }
+
     summary.finished_at = Utc::now();
     if summary.copied_count > 0 || summary.deleted_count > 0 {
-        let mut manifest = SyncManifest::load(data_dir);
-        let _ = manifest.record_activity(ActivityRecord {
-            timestamp: summary.finished_at,
-            source: format!(
-                "PC Folder ({})",
-                plan.source_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Local")
-            ),
-            action: if move_files {
-                "Organized & moved"
-            } else {
-                "Organized & copied"
-            }
-            .to_string(),
-            item_count: summary.copied_count.max(summary.deleted_count),
-            bytes_moved: summary.bytes_copied,
-            bytes_freed: summary.bytes_freed,
-            destination: cfg.destination_dir.to_string_lossy().to_string(),
-            warnings: summary.issues.len(),
-        });
+        let _ = SyncManifest::append_activity(
+            data_dir,
+            &ActivityRecord {
+                timestamp: summary.finished_at,
+                source: format!(
+                    "PC Folder ({})",
+                    plan.source_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Local")
+                ),
+                action: if move_files {
+                    "Organized & moved"
+                } else {
+                    "Organized & copied"
+                }
+                .to_string(),
+                item_count: summary.copied_count.max(summary.deleted_count),
+                bytes_moved: summary.bytes_copied,
+                bytes_freed: summary.bytes_freed,
+                destination: cfg.destination_dir.to_string_lossy().to_string(),
+                warnings: summary.issues.len(),
+            },
+        );
         if cfg.sound_on_complete && !summary.cancelled {
             play_done_chime();
         }
     }
 
     summary
+}
+
+fn same_volume_prefix(a: &Path, b: &Path) -> bool {
+    let pa = a.components().next();
+    let pb = b.components().next();
+    matches!(
+        (pa, pb),
+        (
+            Some(std::path::Component::Prefix(x)),
+            Some(std::path::Component::Prefix(y))
+        ) if x.as_os_str().eq_ignore_ascii_case(y.as_os_str())
+    )
+}
+
+/// Removes now-empty nested subdirectories under `source_root` (never removing `source_root` itself).
+fn prune_empty_source_subdirs(source_root: &Path, dirs: &HashSet<PathBuf>) {
+    let mut sorted: Vec<&PathBuf> = dirs.iter().collect();
+    // Deepest paths first so parent directories become empty and can also be removed.
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
+    for dir in sorted {
+        let mut cur = dir.as_path();
+        while cur != source_root && cur.starts_with(source_root) {
+            if fs::remove_dir(cur).is_err() {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+    }
 }
 
 fn copy_stream_cancellable(
