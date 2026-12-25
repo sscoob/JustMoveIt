@@ -180,7 +180,7 @@ function Capture-AppTab {
             if ($proc.HasExited) {
                 throw "JustMoveIt exited prematurely with code $($proc.ExitCode) on tab $TabName"
             }
-            if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and $proc.MainWindowTitle -eq "JustMoveIt") {
+            if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and $proc.MainWindowTitle -like "JustMoveIt*") {
                 if ([WinCapture]::IsWindowVisible($proc.MainWindowHandle)) {
                     $hwnd = $proc.MainWindowHandle
                     break
@@ -230,6 +230,7 @@ Capture-AppTab -TabName "settings" -OutFile (Join-Path $OutDir "05-settings.png"
 
 $CustomConfig = @{
     destination_dir = $ArchiveDir
+    recent_destinations = @($ArchiveDir, (Join-Path $TmpRoot "ExternalSSD"))
     mode = "MoveAndFreeSpace"
     folder_layout = "ArchiveTimeline"
     archive_start_year = 2024

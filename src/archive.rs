@@ -440,6 +440,243 @@ pub fn scan_archive_snapshot(base_dir: &Path) -> ArchiveSnapshot {
     snap
 }
 
+/// A group of byte-for-byte identical (SHA-256 verified) files inside an archive.
+#[derive(Debug, Clone)]
+pub struct DuplicateGroup {
+    pub sha256: String,
+    pub file_size: u64,
+    /// Canonical file that is ALWAYS preserved.
+    pub keep: PathBuf,
+    /// Exact duplicate copies safe to send to the Recycle Bin.
+    pub duplicates: Vec<PathBuf>,
+}
+
+impl DuplicateGroup {
+    pub fn wasted_bytes(&self) -> u64 {
+        self.file_size.saturating_mul(self.duplicates.len() as u64)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DuplicateAuditProgress {
+    pub stage: String,
+    pub scanned_files: usize,
+    pub hashed_files: usize,
+    pub candidates_total: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DuplicateAuditResult {
+    pub root: PathBuf,
+    pub scanned_files: usize,
+    pub hashed_candidates: usize,
+    pub groups: Vec<DuplicateGroup>,
+    pub duplicate_file_count: usize,
+    pub reclaimable_bytes: u64,
+    pub cancelled: bool,
+}
+
+/// Fast 2-pass exact duplicate scanner across an archive directory:
+/// - Pass 1 indexes non-empty files by byte size (zero file reads for unique sizes).
+/// - Pass 2 uses a quick 64 KB head+tail pre-filter for large files, then full SHA-256 readback.
+///
+/// Never modifies or deletes any file.
+pub fn scan_archive_duplicates(
+    base_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &mut dyn FnMut(DuplicateAuditProgress),
+) -> DuplicateAuditResult {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut result = DuplicateAuditResult {
+        root: base_dir.to_path_buf(),
+        ..DuplicateAuditResult::default()
+    };
+    if !base_dir.is_dir() {
+        return result;
+    }
+
+    let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+    let mut stack = vec![base_dir.to_path_buf()];
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    on_progress(DuplicateAuditProgress {
+        stage: "Indexing archive file sizes...".to_string(),
+        ..DuplicateAuditProgress::default()
+    });
+
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            return result;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.ends_with(".jmi-part") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let sz = meta.len();
+                if sz == 0 {
+                    continue;
+                }
+                result.scanned_files += 1;
+                by_size.entry(sz).or_default().push(entry.path());
+
+                if last_emit.elapsed() >= Duration::from_millis(75) {
+                    last_emit = Instant::now();
+                    on_progress(DuplicateAuditProgress {
+                        stage: "Indexing archive file sizes...".to_string(),
+                        scanned_files: result.scanned_files,
+                        ..DuplicateAuditProgress::default()
+                    });
+                }
+            }
+        }
+    }
+
+    // Collect size-collision buckets (2+ files with identical byte size)
+    let size_buckets: Vec<(u64, Vec<PathBuf>)> = by_size
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .collect();
+    let candidates_total: usize = size_buckets.iter().map(|(_, p)| p.len()).sum();
+
+    on_progress(DuplicateAuditProgress {
+        stage: "SHA-256 verifying size matches...".to_string(),
+        scanned_files: result.scanned_files,
+        hashed_files: 0,
+        candidates_total,
+    });
+
+    let mut io_buf = vec![0u8; 1024 * 1024];
+    let mut hashed_files = 0usize;
+
+    for (file_size, paths) in size_buckets {
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            return result;
+        }
+
+        // Quick 64 KB head + 64 KB tail pre-filter for large files (> 256 KB) to skip full reads of distinct videos
+        let sub_buckets: Vec<Vec<PathBuf>> = if file_size > 256 * 1024 {
+            let mut quick: HashMap<[u8; 32], Vec<PathBuf>> = HashMap::new();
+            for p in paths {
+                if cancel.load(Ordering::Relaxed) {
+                    result.cancelled = true;
+                    return result;
+                }
+                if let Some(fp) = quick_head_tail_hash(&p, file_size) {
+                    quick.entry(fp).or_default().push(p);
+                }
+            }
+            quick.into_values().filter(|v| v.len() >= 2).collect()
+        } else {
+            vec![paths]
+        };
+
+        for bucket in sub_buckets {
+            let mut by_sha: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            for p in bucket {
+                if cancel.load(Ordering::Relaxed) {
+                    result.cancelled = true;
+                    return result;
+                }
+                if let Ok((actual_sz, sha)) = crate::engine::sha256_file_with_buf(&p, &mut io_buf) {
+                    if actual_sz == file_size {
+                        by_sha.entry(sha).or_default().push(p);
+                    }
+                }
+                hashed_files += 1;
+                result.hashed_candidates = hashed_files;
+                if last_emit.elapsed() >= Duration::from_millis(75) {
+                    last_emit = Instant::now();
+                    on_progress(DuplicateAuditProgress {
+                        stage: "SHA-256 verifying size matches...".to_string(),
+                        scanned_files: result.scanned_files,
+                        hashed_files,
+                        candidates_total,
+                    });
+                }
+            }
+
+            for (sha256, mut dup_paths) in by_sha {
+                if dup_paths.len() < 2 {
+                    continue;
+                }
+                dup_paths.sort_by_key(|p| canonical_keeper_rank(p));
+                let keep = dup_paths.remove(0);
+                let wasted = file_size.saturating_mul(dup_paths.len() as u64);
+                result.duplicate_file_count += dup_paths.len();
+                result.reclaimable_bytes = result.reclaimable_bytes.saturating_add(wasted);
+                result.groups.push(DuplicateGroup {
+                    sha256,
+                    file_size,
+                    keep,
+                    duplicates: dup_paths,
+                });
+            }
+        }
+    }
+
+    // Show highest-reclaim duplicate groups first
+    result.groups.sort_by(|a, b| {
+        b.wasted_bytes()
+            .cmp(&a.wasted_bytes())
+            .then_with(|| a.keep.cmp(&b.keep))
+    });
+    result
+}
+
+fn quick_head_tail_hash(path: &Path, file_size: u64) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut f = File::open(path).ok()?;
+    let mut chunk = [0u8; 64 * 1024];
+    let mut hasher = Sha256::new();
+    let n1 = f.read(&mut chunk).ok()?;
+    hasher.update(&chunk[..n1]);
+    if file_size > (64 * 1024) as u64 {
+        f.seek(SeekFrom::Start(file_size - (64 * 1024) as u64))
+            .ok()?;
+        let n2 = f.read(&mut chunk).ok()?;
+        hasher.update(&chunk[..n2]);
+    }
+    Some(hasher.finalize().into())
+}
+
+/// Ranks duplicate paths so the cleanest original copy sorts FIRST and is preserved as `keep`:
+/// 1. Original filename (no `_2`..`_9999` collision suffix) before suffixed copies
+/// 2. Inside a `(DONE)`-tagged folder before untagged duplicates
+/// 3. Shorter path, then earliest lexicographical path (oldest numbered month first)
+fn canonical_keeper_rank(path: &Path) -> (bool, bool, usize, String) {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let has_collision_suffix = stem
+        .rsplit_once('_')
+        .and_then(|(_, num)| num.parse::<u32>().ok())
+        .is_some_and(|n| (2..=9999).contains(&n));
+    let full = path.to_string_lossy().to_string();
+    let in_done_folder = full.to_ascii_uppercase().contains("(DONE)");
+    (has_collision_suffix, !in_done_folder, full.len(), full)
+}
+
 /// Extracts the true capture date from a local photo (EXIF DateTimeOriginal for JPEG/HEIC/PNG/TIFF/WebP/DNG)
 /// or video (QuickTime/MP4 `mvhd` atom creation time), falling back to `fallback`.
 pub fn extract_media_date(path: &Path, fallback: DateTime<Utc>) -> DateTime<Utc> {
@@ -693,5 +930,53 @@ mod tests {
         assert_eq!(snap.months[1].total_bytes, 11_000);
         // Primary folder for Dec 25 should point to Videos since 9000 > 2000
         assert_eq!(snap.months[1].primary_folder, dec_vid);
+    }
+
+    #[test]
+    fn duplicate_audit_finds_exact_matches_and_preserves_canonical_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dec = tmp.path().join("Photos/24_December, 2025");
+        let nov_done = tmp.path().join("Videos/11_November, 2024 (DONE)");
+        let aug = tmp.path().join("Videos/32_August, 2026");
+        fs::create_dir_all(&dec).unwrap();
+        fs::create_dir_all(&nov_done).unwrap();
+        fs::create_dir_all(&aug).unwrap();
+
+        // Exact duplicate photo with `_2` suffix -> must keep IMG_001.JPG
+        let photo_bytes = vec![42u8; 4096];
+        fs::write(dec.join("IMG_001.JPG"), &photo_bytes).unwrap();
+        fs::write(dec.join("IMG_001_2.JPG"), &photo_bytes).unwrap();
+
+        // Same-size DIFFERENT photo -> must NOT be flagged as duplicate
+        let diff_bytes = vec![99u8; 4096];
+        fs::write(dec.join("IMG_002.JPG"), &diff_bytes).unwrap();
+
+        // Large video (> 256 KB to exercise head+tail pre-filter) duplicated across folders -> must keep (DONE) folder copy
+        let mut vid_bytes = vec![7u8; 300 * 1024];
+        vid_bytes[150_000] = 200;
+        fs::write(nov_done.join("CLIP.MOV"), &vid_bytes).unwrap();
+        fs::write(aug.join("CLIP.MOV"), &vid_bytes).unwrap();
+
+        // Same-size large video differing ONLY in the middle (identical head & tail!) -> must NOT falsely match
+        let mut vid_mid_diff = vid_bytes.clone();
+        vid_mid_diff[150_000] = 201;
+        fs::write(aug.join("CLIP_OTHER.MOV"), &vid_mid_diff).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let audit = scan_archive_duplicates(tmp.path(), &cancel, &mut |_| {});
+
+        assert!(!audit.cancelled);
+        assert_eq!(audit.scanned_files, 6);
+        assert_eq!(audit.groups.len(), 2);
+        assert_eq!(audit.duplicate_file_count, 2);
+        assert_eq!(audit.reclaimable_bytes, (300 * 1024 + 4096) as u64);
+
+        // Biggest reclaim first (the 300 KB video)
+        assert_eq!(audit.groups[0].keep, nov_done.join("CLIP.MOV"));
+        assert_eq!(audit.groups[0].duplicates, vec![aug.join("CLIP.MOV")]);
+
+        // Second group keeps canonical non-suffixed photo
+        assert_eq!(audit.groups[1].keep, dec.join("IMG_001.JPG"));
+        assert_eq!(audit.groups[1].duplicates, vec![dec.join("IMG_001_2.JPG")]);
     }
 }

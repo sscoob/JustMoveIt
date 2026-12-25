@@ -1,7 +1,10 @@
 pub mod qr;
 pub mod widgets;
 
-use crate::archive::{precreate_month_folders, scan_archive_snapshot, ArchiveSnapshot};
+use crate::archive::{
+    precreate_month_folders, scan_archive_duplicates, scan_archive_snapshot, ArchiveSnapshot,
+    DuplicateAuditProgress, DuplicateAuditResult,
+};
 use crate::config::AppConfig;
 use crate::engine::{WorkerCommand, WorkerEvent, WorkerHandle};
 use crate::install;
@@ -13,7 +16,9 @@ use crate::model::{
 use crate::organizer::{
     execute_local_organize, scan_local_folder_with_progress, LocalOrganizePlan,
 };
-use crate::system::{allow_wifi_drop_firewall, TaskbarProgress, WindowsChrome};
+use crate::system::{
+    allow_wifi_drop_firewall, move_files_to_recycle_bin, TaskbarProgress, WindowsChrome,
+};
 use crate::wifi_drop::{ReceivedFile, WifiDropServer, WifiEvent};
 use chrono::{Datelike, Local};
 use eframe::egui::{
@@ -88,6 +93,16 @@ enum LocalOrgEvent {
     Finished(TransferSummary),
 }
 
+enum DupAuditEvent {
+    Progress(DuplicateAuditProgress),
+    Finished(DuplicateAuditResult),
+    Recycled {
+        recycled: usize,
+        freed_bytes: u64,
+        errors: Vec<String>,
+    },
+}
+
 pub struct JustMoveItApp {
     data_dir: PathBuf,
     config: AppConfig,
@@ -134,10 +149,20 @@ pub struct JustMoveItApp {
     scroll_to_top: bool,
     // Native Windows 11 DWM titlebar + Taskbar progress controller
     chrome: WindowsChrome,
+    last_window_title: String,
     // Archive Storage Spectrum snapshot (scanned in background for Activity tab)
     archive_snap: Option<ArchiveSnapshot>,
     archive_scanning: bool,
     archive_rx: Option<Receiver<ArchiveSnapshot>>,
+    // Archive Duplicate Audit & safe Recycle Bin cleanup state
+    dup_scanning: bool,
+    dup_cleaning: bool,
+    dup_progress: DuplicateAuditProgress,
+    dup_result: Option<DuplicateAuditResult>,
+    dup_confirm_recycle: bool,
+    dup_show_all: bool,
+    dup_cancel: Arc<AtomicBool>,
+    dup_rx: Option<Receiver<DupAuditEvent>>,
 }
 
 impl JustMoveItApp {
@@ -206,9 +231,18 @@ impl JustMoveItApp {
             toast: None,
             scroll_to_top: false,
             chrome: WindowsChrome::new(),
+            last_window_title: "JustMoveIt".to_string(),
             archive_snap: None,
             archive_scanning: false,
             archive_rx: None,
+            dup_scanning: false,
+            dup_cleaning: false,
+            dup_progress: DuplicateAuditProgress::default(),
+            dup_result: None,
+            dup_confirm_recycle: false,
+            dup_show_all: false,
+            dup_cancel: Arc::new(AtomicBool::new(false)),
+            dup_rx: None,
         };
 
         if auto_start_wifi {
@@ -240,8 +274,82 @@ impl JustMoveItApp {
         });
     }
 
+    fn start_duplicate_audit(&mut self, ctx: &egui::Context) {
+        if self.dup_scanning || self.dup_cleaning {
+            return;
+        }
+        self.dup_cancel.store(true, Ordering::Relaxed);
+        self.dup_cancel = Arc::new(AtomicBool::new(false));
+        self.dup_scanning = true;
+        self.dup_confirm_recycle = false;
+        self.dup_result = None;
+        self.dup_progress = DuplicateAuditProgress {
+            stage: "Indexing archive file sizes...".to_string(),
+            ..DuplicateAuditProgress::default()
+        };
+        let dest = self.config.destination_dir.clone();
+        let cancel = Arc::clone(&self.dup_cancel);
+        let (tx, rx) = mpsc::channel();
+        self.dup_rx = Some(rx);
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let tx_p = tx.clone();
+            let ctx_p = ctx_c.clone();
+            let res = scan_archive_duplicates(&dest, &cancel, &mut |p| {
+                let _ = tx_p.send(DupAuditEvent::Progress(p));
+                ctx_p.request_repaint();
+            });
+            let _ = tx.send(DupAuditEvent::Finished(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn recycle_duplicate_paths(&mut self, paths: Vec<PathBuf>, expected_bytes: u64, ctx: &egui::Context) {
+        if self.dup_scanning || self.dup_cleaning || paths.is_empty() {
+            return;
+        }
+        self.dup_cleaning = true;
+        self.dup_confirm_recycle = false;
+        let (tx, rx) = mpsc::channel();
+        self.dup_rx = Some(rx);
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let sizes: Vec<u64> = paths
+                .iter()
+                .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+                .collect();
+            let (recycled, errors) = move_files_to_recycle_bin(&paths);
+            let actual_freed: u64 = paths
+                .iter()
+                .zip(sizes)
+                .filter(|(p, _)| !p.exists())
+                .map(|(_, s)| s)
+                .sum();
+            let freed_bytes = if actual_freed > 0 {
+                actual_freed
+            } else if recycled == paths.len() {
+                expected_bytes
+            } else {
+                0
+            };
+            let _ = tx.send(DupAuditEvent::Recycled {
+                recycled,
+                freed_bytes,
+                errors,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
     fn save_config(&self) {
         let _ = self.config.save(&self.data_dir);
+        if let Some(srv) = &self.wifi_server {
+            srv.update_target(
+                self.config.destination_dir.clone(),
+                self.config.folder_layout,
+                self.config.archive_start_year,
+            );
+        }
     }
 
     fn notify(&mut self, ctx: &egui::Context, message: impl Into<String>, warning: bool) {
@@ -254,14 +362,18 @@ impl JustMoveItApp {
 
     fn select_tab(&mut self, tab: Tab) {
         self.confirm_reset = false;
+        self.dup_confirm_recycle = false;
         self.tab = tab;
     }
 
     fn handle_input(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         ctx.input_mut(|i| {
-            if self.confirm_reset && i.consume_key(Modifiers::NONE, Key::Escape) {
+            if (self.confirm_reset || self.dup_confirm_recycle)
+                && i.consume_key(Modifiers::NONE, Key::Escape)
+            {
                 self.confirm_reset = false;
+                self.dup_confirm_recycle = false;
             }
             if !i.modifiers.alt && !i.modifiers.shift {
                 for (tab, _, key) in TABS {
@@ -677,32 +789,130 @@ impl JustMoveItApp {
                 self.archive_rx = None;
             }
         }
+
+        let mut dup_events = Vec::new();
+        if let Some(rx) = &self.dup_rx {
+            while let Ok(evt) = rx.try_recv() {
+                dup_events.push(evt);
+            }
+        }
+        let mut rescan_after_recycle = false;
+        for evt in dup_events {
+            match evt {
+                DupAuditEvent::Progress(p) => {
+                    self.dup_progress = p;
+                }
+                DupAuditEvent::Finished(res) => {
+                    self.dup_scanning = false;
+                    self.dup_rx = None;
+                    if res.cancelled {
+                        self.notify(ctx, "Duplicate scan cancelled", true);
+                    } else {
+                        self.dup_result = Some(res);
+                    }
+                }
+                DupAuditEvent::Recycled {
+                    recycled,
+                    freed_bytes,
+                    errors,
+                } => {
+                    self.dup_cleaning = false;
+                    self.dup_rx = None;
+                    self.archive_snap = None;
+                    self.dup_result = None;
+                    if errors.is_empty() {
+                        let msg = if freed_bytes > 0 {
+                            format!(
+                                "Moved {} {} to Recycle Bin ({} freed)",
+                                recycled,
+                                pluralize(recycled, "duplicate", "duplicates"),
+                                format_bytes(freed_bytes)
+                            )
+                        } else {
+                            format!(
+                                "Moved {} {} to Recycle Bin",
+                                recycled,
+                                pluralize(recycled, "duplicate", "duplicates")
+                            )
+                        };
+                        self.notify(ctx, msg, false);
+                    } else {
+                        self.notify(
+                            ctx,
+                            format!(
+                                "Recycled {}, {} failed ({})",
+                                recycled,
+                                errors.len(),
+                                errors[0]
+                            ),
+                            true,
+                        );
+                    }
+                    rescan_after_recycle = true;
+                }
+            }
+        }
+        if rescan_after_recycle {
+            self.refresh_archive_snapshot(ctx);
+            self.start_duplicate_audit(ctx);
+        }
     }
 
-    fn sync_windows_chrome(&mut self) {
+    fn sync_windows_chrome(&mut self, ctx: &egui::Context) {
         self.chrome.sync_theme(self.config.dark_mode);
-        let tb = if self.transferring {
+        let (tb, desired_title) = if self.transferring {
             match &self.progress {
-                Some(p) if p.total_bytes > 0 => TaskbarProgress::Normal(p.bytes_done, p.total_bytes),
-                Some(p) if p.total_items > 0 => {
-                    TaskbarProgress::Normal(p.current_index as u64, p.total_items as u64)
+                Some(p) if p.total_bytes > 0 => {
+                    let pct = ((p.bytes_done as f64 / p.total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+                    let mbs = p.speed_bytes_per_sec / (1024.0 * 1024.0);
+                    let rem = p.total_bytes.saturating_sub(p.bytes_done);
+                    let title = if p.speed_bytes_per_sec > 1.0 {
+                        format!(
+                            "JustMoveIt · {pct:.0}% · {mbs:.1} MB/s · {}",
+                            format_eta(rem as f64 / p.speed_bytes_per_sec)
+                        )
+                    } else {
+                        format!("JustMoveIt · {pct:.0}% · {}", p.stage)
+                    };
+                    (TaskbarProgress::Normal(p.bytes_done, p.total_bytes), title)
                 }
-                _ => TaskbarProgress::Indeterminate,
+                Some(p) if p.total_items > 0 => {
+                    let pct = ((p.current_index as f64 / p.total_items as f64) * 100.0).clamp(0.0, 100.0);
+                    (
+                        TaskbarProgress::Normal(p.current_index as u64, p.total_items as u64),
+                        format!("JustMoveIt · {pct:.0}%"),
+                    )
+                }
+                _ => (TaskbarProgress::Indeterminate, "JustMoveIt · Transferring...".to_string()),
             }
         } else if self.pc_running {
             match &self.pc_progress {
-                Some(p) if p.total_bytes > 0 => TaskbarProgress::Normal(p.bytes_done, p.total_bytes),
-                Some(p) if p.total_items > 0 => {
-                    TaskbarProgress::Normal(p.current_index as u64, p.total_items as u64)
+                Some(p) if p.total_bytes > 0 => {
+                    let pct = ((p.bytes_done as f64 / p.total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+                    (
+                        TaskbarProgress::Normal(p.bytes_done, p.total_bytes),
+                        format!("JustMoveIt · Organizing {pct:.0}%"),
+                    )
                 }
-                _ => TaskbarProgress::Indeterminate,
+                Some(p) if p.total_items > 0 => {
+                    let pct = ((p.current_index as f64 / p.total_items as f64) * 100.0).clamp(0.0, 100.0);
+                    (
+                        TaskbarProgress::Normal(p.current_index as u64, p.total_items as u64),
+                        format!("JustMoveIt · Organizing {pct:.0}%"),
+                    )
+                }
+                _ => (TaskbarProgress::Indeterminate, "JustMoveIt · Organizing...".to_string()),
             }
-        } else if self.scanning || self.pc_scanning {
-            TaskbarProgress::Indeterminate
+        } else if self.scanning || self.pc_scanning || self.dup_scanning || self.dup_cleaning {
+            (TaskbarProgress::Indeterminate, "JustMoveIt".to_string())
         } else {
-            TaskbarProgress::Off
+            (TaskbarProgress::Off, "JustMoveIt".to_string())
         };
         self.chrome.set_taskbar_progress(tb);
+        if desired_title != self.last_window_title {
+            self.last_window_title = desired_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+        }
     }
 }
 
@@ -710,6 +920,7 @@ impl Drop for JustMoveItApp {
     fn drop(&mut self) {
         self.worker.cancel_flag.store(true, Ordering::Relaxed);
         self.pc_cancel.store(true, Ordering::Relaxed);
+        self.dup_cancel.store(true, Ordering::Relaxed);
         let _ = self.worker.tx.send(WorkerCommand::Shutdown);
         if let Some(mut srv) = self.wifi_server.take() {
             srv.stop();
@@ -721,7 +932,7 @@ impl eframe::App for JustMoveItApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
         self.handle_input(ctx);
-        self.sync_windows_chrome();
+        self.sync_windows_chrome(ctx);
         let pal = Palette::for_mode(self.config.dark_mode);
 
         // Top OLED Instrument Navigation Bar
@@ -1528,6 +1739,7 @@ impl JustMoveItApp {
             ui.add_space(5.0);
 
             // Destination Archive Bar
+            let mut switched_archive: Option<PathBuf> = None;
             inset_panel(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1545,10 +1757,22 @@ impl JustMoveItApp {
                                 .set_directory(&self.config.destination_dir)
                                 .pick_folder()
                             {
-                                self.config.destination_dir = folder;
-                                self.save_config();
-                                self.recompute_plan();
+                                switched_archive = Some(folder);
                             }
+                        }
+                        if !self.transferring && self.config.recent_destinations.len() > 1 {
+                            egui::ComboBox::from_id_salt("recent_archives_combo")
+                                .selected_text(RichText::new("Recent").size(12.0).color(pal.ink))
+                                .width(78.0)
+                                .show_ui(ui, |ui| {
+                                    for recent in &self.config.recent_destinations {
+                                        let sel = *recent == self.config.destination_dir;
+                                        let txt = recent.to_string_lossy();
+                                        if ui.selectable_label(sel, txt.as_ref()).clicked() && !sel {
+                                            switched_archive = Some(recent.clone());
+                                        }
+                                    }
+                                });
                         }
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.horizontal(|ui| {
@@ -1572,6 +1796,13 @@ impl JustMoveItApp {
                     });
                 });
             });
+            if let Some(folder) = switched_archive {
+                self.config.record_destination(folder);
+                self.archive_snap = None;
+                self.dup_result = None;
+                self.save_config();
+                self.recompute_plan();
+            }
 
             ui.add_space(6.0);
 
@@ -1766,6 +1997,25 @@ impl JustMoveItApp {
                                     }
                                 }
                             });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("SAVING TO")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(pal.dim),
+                                );
+                                let dest_str = self.config.destination_dir.to_string_lossy();
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(dest_str.as_ref())
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(dest_str.as_ref());
+                            });
                             if !info.lan_ip_detected {
                                 ui.add_space(6.0);
                                 ui.label(
@@ -1812,6 +2062,7 @@ impl JustMoveItApp {
         if !self.wifi_received.is_empty() {
             ui.add_space(12.0);
             let mut clear_received = false;
+            let total_received_bytes: u64 = self.wifi_received.iter().map(|f| f.size).sum();
             oled_card(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 card_header(
@@ -1819,7 +2070,15 @@ impl JustMoveItApp {
                     pal,
                     Some(pal.accent),
                     "Received This Session",
-                    Some((&format!("{} FILES", self.wifi_received.len()), pal.accent)),
+                    Some((
+                        &format!(
+                            "{} {} · {}",
+                            self.wifi_received.len(),
+                            pluralize(self.wifi_received.len(), "FILE", "FILES"),
+                            format_bytes(total_received_bytes)
+                        ),
+                        pal.accent,
+                    )),
                 );
                 ui.add_space(8.0);
                 for f in &self.wifi_received {
@@ -2106,6 +2365,14 @@ impl JustMoveItApp {
             None => true,
             Some(s) => s.root != self.config.destination_dir,
         };
+        if self
+            .dup_result
+            .as_ref()
+            .is_some_and(|r| r.root != self.config.destination_dir)
+        {
+            self.dup_result = None;
+            self.dup_confirm_recycle = false;
+        }
         if needs_snap && !self.archive_scanning {
             self.refresh_archive_snapshot(ctx);
         }
@@ -2277,6 +2544,314 @@ impl JustMoveItApp {
         }
         if let Some(dir) = open_month_folder {
             open_folder_in_explorer(&dir);
+        }
+
+        ui.add_space(12.0);
+
+        // ARCHIVE DUPLICATE AUDIT & SAFE RECYCLE BIN CLEANUP
+        let mut start_dup_scan = false;
+        let mut cancel_dup_scan = false;
+        let mut recycle_job: Option<(Vec<PathBuf>, u64)> = None;
+        oled_card(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (dot_col, badge_txt, badge_col) = if self.dup_cleaning {
+                (pal.orange, "MOVING TO RECYCLE BIN".to_string(), pal.orange)
+            } else if self.dup_scanning {
+                (pal.accent, "VERIFYING SHA-256".to_string(), pal.accent)
+            } else if let Some(res) = &self.dup_result {
+                if res.groups.is_empty() {
+                    (pal.accent, "SPOTLESS".to_string(), pal.accent)
+                } else {
+                    (
+                        pal.orange,
+                        format!(
+                            "{} {} · {} RECLAIMABLE",
+                            res.duplicate_file_count,
+                            pluralize(res.duplicate_file_count, "DUP", "DUPS"),
+                            format_bytes(res.reclaimable_bytes)
+                        ),
+                        pal.orange,
+                    )
+                }
+            } else {
+                (pal.dim, "SHA-256 AUDIT".to_string(), pal.muted)
+            };
+
+            card_header(
+                ui,
+                pal,
+                Some(dot_col),
+                "Archive Duplicate Audit",
+                Some((&badge_txt, badge_col)),
+            );
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.dup_scanning {
+                        if hardware_button(ui, "Cancel", pal, 28.0) {
+                            cancel_dup_scan = true;
+                        }
+                    } else if !self.dup_cleaning
+                        && hardware_button(
+                            ui,
+                            if self.dup_result.is_some() {
+                                "Re-Scan Archive"
+                            } else {
+                                "Scan for Duplicates"
+                            },
+                            pal,
+                            28.0,
+                        )
+                    {
+                        start_dup_scan = true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "2-pass size + SHA-256 audit. Originals stay untouched; duplicates move safely to the Windows Recycle Bin.",
+                                )
+                                .size(12.0)
+                                .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            });
+
+            if self.dup_scanning {
+                ui.add_space(8.0);
+                let p = &self.dup_progress;
+                let (frac, left_lbl, right_lbl) = if p.candidates_total > 0 {
+                    let f = (p.hashed_files as f32 / p.candidates_total as f32).clamp(0.0, 1.0);
+                    (
+                        Some(f),
+                        format!(
+                            "{} ({} / {} size matches)",
+                            p.stage, p.hashed_files, p.candidates_total
+                        ),
+                        format!("{:.0}%", f * 100.0),
+                    )
+                } else {
+                    (
+                        None,
+                        format!("{} ({} files indexed)", p.stage, format_count(p.scanned_files)),
+                        "SCANNING".to_string(),
+                    )
+                };
+                paint_instrument_bar(
+                    ui,
+                    frac,
+                    28.0,
+                    pal.accent,
+                    pal,
+                    Some(&left_lbl),
+                    Some(&right_lbl),
+                );
+            } else if self.dup_cleaning {
+                ui.add_space(8.0);
+                paint_instrument_bar(
+                    ui,
+                    None,
+                    28.0,
+                    pal.orange,
+                    pal,
+                    Some("Moving verified duplicates to Windows Recycle Bin..."),
+                    Some("CLEANING"),
+                );
+            } else if let Some(res) = &self.dup_result {
+                ui.add_space(8.0);
+                if res.groups.is_empty() {
+                    inset_panel(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!(
+                                "Zero exact duplicates found across {} archived files.",
+                                format_count(res.scanned_files)
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(pal.accent),
+                        );
+                    });
+                } else {
+                    // Action strip: Recycle All (with 2-click confirmation)
+                    inset_panel(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} duplicate {} ({} extra {}) · {} reclaimable",
+                                    res.groups.len(),
+                                    pluralize(res.groups.len(), "group", "groups"),
+                                    res.duplicate_file_count,
+                                    pluralize(res.duplicate_file_count, "file", "files"),
+                                    format_bytes(res.reclaimable_bytes)
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(pal.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !self.dup_confirm_recycle {
+                                    let btn = Button::new(
+                                        RichText::new(format!(
+                                            "Move {} to Recycle Bin",
+                                            res.duplicate_file_count
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(pal.accent_ink),
+                                    )
+                                    .fill(pal.orange)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(Vec2::new(0.0, 28.0));
+                                    if tactile(ui.add(btn), pal.ink, 9, ui) {
+                                        self.dup_confirm_recycle = true;
+                                    }
+                                } else {
+                                    if hardware_button(ui, "Cancel", pal, 28.0) {
+                                        self.dup_confirm_recycle = false;
+                                    }
+                                    let confirm_btn = Button::new(
+                                        RichText::new("Confirm Recycle Bin")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.danger)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(Vec2::new(0.0, 28.0));
+                                    if tactile(ui.add(confirm_btn), pal.ink, 9, ui) {
+                                        let all_dups: Vec<PathBuf> = res
+                                            .groups
+                                            .iter()
+                                            .flat_map(|g| g.duplicates.iter().cloned())
+                                            .collect();
+                                        recycle_job = Some((all_dups, res.reclaimable_bytes));
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    let limit = if self.dup_show_all {
+                        res.groups.len()
+                    } else {
+                        6
+                    };
+                    for grp in res.groups.iter().take(limit) {
+                        inset_panel(pal).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let rel_keep = grp
+                                .keep
+                                .strip_prefix(&res.root)
+                                .unwrap_or(&grp.keep)
+                                .to_string_lossy();
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if hardware_button(ui, "Recycle", pal, 24.0) {
+                                        recycle_job =
+                                            Some((grp.duplicates.clone(), grp.wasted_bytes()));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} wasted",
+                                            format_bytes(grp.wasted_bytes())
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .strong()
+                                        .color(pal.orange),
+                                    );
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        pill_tag(ui, "KEEP", pal.accent, pal);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(rel_keep.as_ref())
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(pal.ink),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(grp.keep.display().to_string());
+                                    });
+                                });
+                            });
+                            for dup in &grp.duplicates {
+                                ui.add_space(2.0);
+                                let rel_dup = dup
+                                    .strip_prefix(&res.root)
+                                    .unwrap_or(dup)
+                                    .to_string_lossy();
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(dir) = dup.parent() {
+                                            let open_btn = ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new("Open ↗")
+                                                            .size(11.0)
+                                                            .color(pal.accent),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text(dir.display().to_string());
+                                            if open_btn
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                open_folder_in_explorer(dir);
+                                            }
+                                        }
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            pill_tag(ui, "DUP", pal.orange, pal);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(rel_dup.as_ref())
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(pal.muted),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(dup.display().to_string());
+                                        });
+                                    });
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                    if res.groups.len() > 6 {
+                        let lbl = if self.dup_show_all {
+                            "Show top 6 groups".to_string()
+                        } else {
+                            format!("Show all {} duplicate groups", res.groups.len())
+                        };
+                        if hardware_button(ui, &lbl, pal, 26.0) {
+                            self.dup_show_all = !self.dup_show_all;
+                        }
+                    }
+                }
+            }
+        });
+        if start_dup_scan {
+            self.start_duplicate_audit(ctx);
+        }
+        if cancel_dup_scan {
+            self.dup_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some((paths, bytes)) = recycle_job {
+            self.recycle_duplicate_paths(paths, bytes, ctx);
         }
 
         ui.add_space(12.0);

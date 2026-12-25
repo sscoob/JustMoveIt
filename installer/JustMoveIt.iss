@@ -1,6 +1,6 @@
 ﻿; JustMoveIt Per-User Windows 11 Installer (no admin UAC prompt)
 #define MyAppName "JustMoveIt"
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "1.8.0"
 #define MyAppPublisher "JustMoveIt"
 #define MyAppExeName "JustMoveIt.exe"
 

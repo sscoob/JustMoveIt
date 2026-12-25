@@ -12,9 +12,16 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub struct WifiDropTarget {
+    pub dest_dir: PathBuf,
+    pub layout: FolderLayout,
+    pub archive_start_year: i32,
+}
 
 #[derive(Debug, Clone)]
 pub struct WifiDropInfo {
@@ -44,11 +51,26 @@ pub enum WifiEvent {
 pub struct WifiDropServer {
     pub info: WifiDropInfo,
     pub rx: Receiver<WifiEvent>,
+    target: Arc<RwLock<WifiDropTarget>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WifiDropServer {
+    pub fn update_target(&self, dest_dir: PathBuf, layout: FolderLayout, archive_start_year: i32) {
+        if let Ok(mut guard) = self.target.write() {
+            guard.dest_dir = dest_dir;
+            guard.layout = layout;
+            guard.archive_start_year = archive_start_year;
+        }
+    }
+
+    pub fn current_dest_dir(&self) -> PathBuf {
+        self.target
+            .read()
+            .map(|g| g.dest_dir.clone())
+            .unwrap_or_default()
+    }
     pub fn start(
         dest_dir: PathBuf,
         data_dir: PathBuf,
@@ -112,6 +134,12 @@ impl WifiDropServer {
         };
 
         let (tx, rx) = mpsc::channel::<WifiEvent>();
+        let target = Arc::new(RwLock::new(WifiDropTarget {
+            dest_dir,
+            layout,
+            archive_start_year,
+        }));
+        let target_bg = Arc::clone(&target);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
@@ -120,7 +148,10 @@ impl WifiDropServer {
                 match listener.accept() {
                     Ok((stream, _addr)) => {
                         let tx_c = tx.clone();
-                        let dest_c = dest_dir.clone();
+                        let cur_target = target_bg
+                            .read()
+                            .map(|g| g.clone())
+                            .unwrap_or_else(|e| e.into_inner().clone());
                         let data_c = data_dir.clone();
                         let pin_c = pin.clone();
                         let tok_c = token.clone();
@@ -128,10 +159,10 @@ impl WifiDropServer {
                         thread::spawn(move || {
                             if let Err(e) = handle_client(
                                 stream,
-                                &dest_c,
+                                &cur_target.dest_dir,
                                 &data_c,
-                                layout,
-                                archive_start_year,
+                                cur_target.layout,
+                                cur_target.archive_start_year,
                                 &pin_c,
                                 &tok_c,
                                 &tx_c,
@@ -155,6 +186,7 @@ impl WifiDropServer {
         Ok(Self {
             info,
             rx,
+            target,
             stop,
             handle: Some(handle),
         })
@@ -336,7 +368,7 @@ fn handle_client(
 
             let raw_name = headers
                 .get("x-filename")
-                .map(|v| percent_decode(v))
+                .map(|v| percent_decode_strict(v))
                 .unwrap_or_else(|| "iphone_file.bin".to_string());
             let safe_name = sanitize_filename(&raw_name);
 
@@ -344,8 +376,8 @@ fn handle_client(
             let staging = dest_dir.join(".jmi-staging");
             if let Err(e) = fs::create_dir_all(&staging) {
                 let msg = format!(
-                    r#"{{"ok":false,"error":"Cannot create folder: {}"}}"#,
-                    escape_json(&e.to_string())
+                    r#"{{"ok":false,"error":{}}}"#,
+                    json_str(&format!("Cannot create folder: {e}"))
                 );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
@@ -358,8 +390,8 @@ fn handle_client(
                 Ok(f) => f,
                 Err(e) => {
                     let msg = format!(
-                        r#"{{"ok":false,"error":"Cannot write file: {}"}}"#,
-                        escape_json(&e.to_string())
+                        r#"{{"ok":false,"error":{}}}"#,
+                        json_str(&format!("Cannot write file: {e}"))
                     );
                     send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                     return Ok(());
@@ -379,8 +411,8 @@ fn handle_client(
                         if let Err(e) = out.write_all(&buf[..n]) {
                             let _ = fs::remove_file(&part_path);
                             let msg = format!(
-                                r#"{{"ok":false,"error":"Disk write error: {}"}}"#,
-                                escape_json(&e.to_string())
+                                r#"{{"ok":false,"error":{}}}"#,
+                                json_str(&format!("Disk write error: {e}"))
                             );
                             send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                             return Ok(());
@@ -392,8 +424,8 @@ fn handle_client(
                     Err(e) => {
                         let _ = fs::remove_file(&part_path);
                         let msg = format!(
-                            r#"{{"ok":false,"error":"Upload interrupted: {}"}}"#,
-                            escape_json(&e.to_string())
+                            r#"{{"ok":false,"error":{}}}"#,
+                            json_str(&format!("Upload interrupted: {e}"))
                         );
                         send_response(&mut write_stream, 400, "application/json", msg.as_bytes());
                         return Ok(());
@@ -452,8 +484,8 @@ fn handle_client(
             if let Err(e) = fs::create_dir_all(&folder) {
                 let _ = fs::remove_file(&part_path);
                 let msg = format!(
-                    r#"{{"ok":false,"error":"Cannot create folder: {}"}}"#,
-                    escape_json(&e.to_string())
+                    r#"{{"ok":false,"error":{}}}"#,
+                    json_str(&format!("Cannot create folder: {e}"))
                 );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
@@ -500,8 +532,8 @@ fn handle_client(
             if !finalized {
                 let _ = fs::remove_file(&part_path);
                 let msg = format!(
-                    r#"{{"ok":false,"error":"Finalize failed: {}"}}"#,
-                    escape_json(&last_err)
+                    r#"{{"ok":false,"error":{}}}"#,
+                    json_str(&format!("Finalize failed: {last_err}"))
                 );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
@@ -543,9 +575,9 @@ fn handle_client(
             }
 
             let resp = format!(
-                r#"{{"ok":true,"name":"{}","folder":"{}","size":{},"duplicate":{}}}"#,
-                escape_json(&saved_name),
-                escape_json(&rel_folder),
+                r#"{{"ok":true,"name":{},"folder":{},"size":{},"duplicate":{}}}"#,
+                json_str(&saved_name),
+                json_str(&rel_folder),
                 total_written,
                 duplicate
             );
@@ -614,12 +646,32 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn percent_decode_strict(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 fn render_mobile_page(authed: bool, token: &str) -> String {
-    let init_token = escape_json(token);
+    let init_token = json_str(token);
     let init_authed = if authed { "true" } else { "false" };
     format!(
         r##"<!doctype html>
@@ -630,15 +682,16 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
 <meta name="theme-color" content="#141416">
 <title>JustMoveIt — Send from iPhone</title>
 <style>
-  :root {{ color-scheme:dark; --signal:#18f260; --muted:#acafb9; --rim:#303036; --well:#19191d; }}
+  :root {{ color-scheme:dark; --signal:#18f260; --orange:#ff581a; --muted:#acafb9; --rim:#303036; --well:#19191d; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:auto; max-width:520px; padding:calc(env(safe-area-inset-top) + 26px) max(16px,env(safe-area-inset-left)) calc(env(safe-area-inset-bottom) + 28px) max(16px,env(safe-area-inset-right)); background:#141416; color:#f5f5f7; font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; }}
-  header,.line {{ display:flex; align-items:center; gap:12px; }}
+  header,.line,.actions {{ display:flex; align-items:center; gap:10px; }}
   header {{ margin:0 4px 22px; font-weight:700; font-size:18px; }}
   header::before {{ content:"→"; background:var(--signal); color:black; font-size:24px; border-radius:10px; width:36px; text-align:center; }}
   .tag {{ margin-left:auto; font-size:11px; letter-spacing:.1em; color:var(--muted); }}
   .tag::before {{ content:""; display:inline-block; background:var(--signal); box-shadow:0 0 9px #18f26088; border-radius:50%; width:7px; height:7px; margin-right:8px; }}
-  main {{ background:#070709; border:1px solid var(--rim); border-radius:20px; padding:22px 18px; box-shadow:inset 0 1px #ffffff14; }}
+  main {{ background:#070709; border:1px solid var(--rim); border-radius:20px; padding:22px 18px; box-shadow:inset 0 1px #ffffff14; transition:border-color .15s; }}
+  main.drag {{ border-color:var(--signal); }}
   main::before {{ content:""; display:block; width:36px; height:3px; margin:-23px 0 22px; border-radius:2px; background:var(--signal); }}
   h1 {{ font-size:28px; letter-spacing:-.035em; margin:0; }}
   p {{ margin:6px 0 18px; color:var(--muted); font-size:15px; overflow-wrap:anywhere; }}
@@ -646,6 +699,7 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
   button {{ cursor:pointer; touch-action:manipulation; font-weight:700; color:#000; background:var(--signal); }}
   button:active {{ opacity:.85; }}
   button:disabled {{ background:var(--well); color:var(--muted); }}
+  #cancelBtn {{ width:auto; min-width:104px; padding:0 18px; background:var(--orange); color:#000; }}
   :focus-visible {{ outline:2px solid white; outline-offset:3px; }}
   #pinInput {{ color:white; background:var(--well); text-align:center; font-size:24px; letter-spacing:.28em; border:1px solid var(--rim); margin-bottom:12px; }}
   #totals {{ margin-top:22px; font-size:22px; font-weight:650; letter-spacing:-.02em; }}
@@ -657,12 +711,12 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
   .err,.err .result {{ color:#ff7948; }}
   .track {{ margin:9px 0 6px; height:7px; overflow:hidden; background:var(--well); border-radius:4px; }}
   .bar {{ height:100%; width:0; background:var(--signal); }}
-  .err .bar {{ background:#ff581a; }}
+  .err .bar {{ background:var(--orange); }}
 </style>
 </head>
 <body>
   <header>JustMoveIt <span class="tag">WI-FI DROP</span></header>
-  <main>
+  <main id="card">
     <form id="pinBox">
       <h1>Connect to your PC</h1>
       <p><label for="pinInput">Enter the 6-digit PIN shown in Wi-Fi Files.</label></p>
@@ -674,7 +728,10 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
       <h1>Send to PC</h1>
       <p>Choose photos, videos or files to send now. Keep this page open until they’re saved.</p>
       <input id="fileInput" type="file" multiple hidden>
-      <button id="pickBtn">Choose files</button>
+      <div class="actions">
+        <button id="pickBtn">Choose files</button>
+        <button id="cancelBtn" type="button" hidden>Cancel</button>
+      </div>
       <div id="totals"></div>
       <p id="status" role="status"></p>
       <div id="list"></div>
@@ -682,14 +739,18 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
   </main>
 
 <script>
-let token = "{init_token}";
+let token = {init_token};
 const authed = {init_authed};
 const byId = id => document.getElementById(id);
 const pinBox = byId('pinBox');
 const pickBtn = byId('pickBtn');
+const cancelBtn = byId('cancelBtn');
 const fileInput = byId('fileInput');
 const list = byId('list');
 const statusEl = byId('status');
+const card = byId('card');
+let activeXhr = null;
+let stopRequested = false;
 
 function showDrop() {{
   pinBox.hidden = true;
@@ -729,18 +790,40 @@ function formatSize(bytes) {{
   return bytes.toFixed(i ? 1 : 0) + ' ' + units[i];
 }}
 
+cancelBtn.onclick = () => {{
+  stopRequested = true;
+  if (activeXhr) activeXhr.abort();
+}};
+
 pickBtn.onclick = () => fileInput.click();
-fileInput.onchange = async () => {{
-  const files = Array.from(fileInput.files || []);
+fileInput.onchange = () => handleFiles(Array.from(fileInput.files || []));
+
+card.addEventListener('dragover', e => {{
+  if (!byId('dropBox').hidden) {{ e.preventDefault(); card.classList.add('drag'); }}
+}});
+card.addEventListener('dragleave', () => card.classList.remove('drag'));
+card.addEventListener('drop', e => {{
+  card.classList.remove('drag');
+  if (byId('dropBox').hidden) return;
+  e.preventDefault();
+  handleFiles(Array.from(e.dataTransfer?.files || []));
+}});
+
+async function handleFiles(files) {{
   if (!files.length || pickBtn.disabled) return;
   pickBtn.disabled = true;
+  cancelBtn.hidden = false;
+  stopRequested = false;
   list.replaceChildren();
   const total = files.reduce((sum, file) => sum + file.size, 0);
   byId('totals').textContent = files.length + (files.length === 1 ? ' file' : ' files') + ' · ' + formatSize(total);
   statusEl.className = '';
   let saved = 0;
+  let processed = 0;
   for (const [i, file] of files.entries()) {{
-    pickBtn.textContent = 'Sending ' + (i + 1) + ' of ' + files.length;
+    if (stopRequested) break;
+    processed = i + 1;
+    pickBtn.textContent = 'Sending ' + processed + ' of ' + files.length;
     statusEl.textContent = saved + ' saved · ' + (i - saved) + ' failed';
     const row = document.createElement('div');
     row.className = 'item';
@@ -753,15 +836,22 @@ fileInput.onchange = async () => {{
     const result = row.querySelector('.result');
     track.setAttribute('aria-label', file.name);
     list.prepend(row);
-    function progress(pct) {{
+    const started = performance.now();
+    function progress(pct, loaded) {{
       track.setAttribute('aria-valuenow', pct);
       bar.style.width = pct + '%';
-      result.textContent = pct === 100 ? 'Saving on PC…' : pct + '%';
+      if (pct === 100) {{
+        result.textContent = 'Verifying & sorting on PC…';
+      }} else {{
+        const secs = (performance.now() - started) / 1000;
+        const speed = secs > 0.25 && loaded ? ' · ' + formatSize(loaded / secs) + '/s' : '';
+        result.textContent = pct + '%' + speed;
+      }}
     }}
-    progress(0);
+    progress(0, 0);
     try {{
       const response = await uploadOne(file, progress);
-      progress(100);
+      progress(100, file.size);
       result.textContent = response.duplicate
         ? (response.folder ? 'Already saved in ' + response.folder : 'Already saved')
         : (response.folder ? 'Saved to ' + response.folder : 'Saved');
@@ -771,22 +861,27 @@ fileInput.onchange = async () => {{
       result.textContent = error.message || 'Upload failed';
     }}
   }}
-  const failed = files.length - saved;
-  statusEl.className = failed ? 'err' : '';
-  statusEl.textContent = saved + ' of ' + files.length + ' saved' + (failed ? ' · ' + failed + ' failed' : ' to your PC');
+  activeXhr = null;
+  cancelBtn.hidden = true;
+  const failed = processed - saved;
+  statusEl.className = (failed || stopRequested) ? 'err' : '';
+  statusEl.textContent = stopRequested
+    ? ('Cancelled · ' + saved + ' of ' + files.length + ' saved')
+    : (saved + ' of ' + files.length + ' saved' + (failed ? ' · ' + failed + ' failed' : ' to your PC'));
   fileInput.value = '';
   pickBtn.disabled = false;
   pickBtn.textContent = 'Choose more files';
-}};
+}}
 
 function uploadOne(file, onPct) {{
   return new Promise((resolve, reject) => {{
     const xhr = new XMLHttpRequest();
+    activeXhr = xhr;
     xhr.open('POST', '/upload');
     xhr.setRequestHeader('X-Token', token);
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
     xhr.upload.onprogress = e => {{
-      if (e.lengthComputable && e.total) onPct(Math.floor((e.loaded / e.total) * 100));
+      if (e.lengthComputable && e.total) onPct(Math.floor((e.loaded / e.total) * 100), e.loaded);
     }};
     xhr.onload = () => {{
       try {{
@@ -806,4 +901,22 @@ function uploadOne(file, onPct) {{
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_percent_decode_preserves_plus_in_filenames() {
+        assert_eq!(percent_decode_strict("C++%20Notes.pdf"), "C++ Notes.pdf");
+        assert_eq!(percent_decode_strict("IMG%2B1%20(2).HEIC"), "IMG+1 (2).HEIC");
+    }
+
+    #[test]
+    fn json_str_escapes_control_chars_and_quotes() {
+        let encoded = json_str("line1\r\n\"quoted\"\\path");
+        let decoded: String = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, "line1\r\n\"quoted\"\\path");
+    }
 }

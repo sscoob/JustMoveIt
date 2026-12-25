@@ -119,6 +119,66 @@ pub fn allow_wifi_drop_firewall() -> Result<(), String> {
     Err("Windows Firewall helper is only available on Windows.".to_string())
 }
 
+/// Sends one or more files safely to the Windows Recycle Bin (`FOF_ALLOWUNDO`, recoverable!).
+/// Never permanently deletes files. Returns `(recycled_count, failed_messages)`.
+#[cfg(windows)]
+pub fn move_files_to_recycle_bin(paths: &[std::path::PathBuf]) -> (usize, Vec<String>) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    let mut recycled = 0usize;
+    let mut errors = Vec::new();
+
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        // SHFileOperationW requires a double-NUL-terminated UTF-16 buffer and canonical/normal paths (no `\\?\` prefix).
+        let raw = path.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let mut wide: Vec<u16> = std::ffi::OsStr::new(clean).encode_wide().collect();
+        wide.push(0);
+        wide.push(0);
+
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            fAnyOperationsAborted: windows::Win32::Foundation::BOOL(0),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+
+        let rc = unsafe { SHFileOperationW(&mut op) };
+        if rc == 0 && !op.fAnyOperationsAborted.as_bool() && !path.exists() {
+            recycled += 1;
+        } else {
+            errors.push(format!(
+                "Could not recycle {} (code {rc})",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+            ));
+        }
+    }
+
+    (recycled, errors)
+}
+
+#[cfg(not(windows))]
+pub fn move_files_to_recycle_bin(_paths: &[std::path::PathBuf]) -> (usize, Vec<String>) {
+    (
+        0,
+        vec!["Windows Recycle Bin helper is only available on Windows.".to_string()],
+    )
+}
+
 /// Taskbar progress bar state for native Windows 11 taskbar integration (`ITaskbarList3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarProgress {
@@ -182,7 +242,7 @@ impl WindowsChrome {
             if win_pid == state.pid {
                 let mut buf = [0u16; 64];
                 let len = GetWindowTextW(hwnd, &mut buf) as usize;
-                if len > 0 && String::from_utf16_lossy(&buf[..len]) == "JustMoveIt" {
+                if len > 0 && String::from_utf16_lossy(&buf[..len]).starts_with("JustMoveIt") {
                     state.found = Some(hwnd);
                     return BOOL(0);
                 }

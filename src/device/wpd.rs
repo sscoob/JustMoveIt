@@ -569,9 +569,13 @@ impl DeviceBackend for WpdBackend {
             let mut parsed_any_error = false;
 
             if let Some(res_coll) = results {
-                let cnt = 0u32;
-                if res_coll.GetCount(&cnt).is_ok() {
-                    let n = (cnt as usize).min(object_ids.len());
+                let mut cnt: u32 = 0;
+                // windows-rs marks GetCount's out-pointer as `*const u32` due to win32metadata;
+                // derive the pointer from `&mut cnt` and read via volatile so LLVM never folds `cnt` to 0.
+                let cnt_ptr: *mut u32 = &mut cnt;
+                if res_coll.GetCount(cnt_ptr as *const u32).is_ok() {
+                    let count_val = std::ptr::read_volatile(cnt_ptr);
+                    let n = (count_val as usize).min(object_ids.len());
                     for (i, slot) in per_item.iter_mut().enumerate().take(n) {
                         let mut item_pv = PROPVARIANT::default();
                         if res_coll

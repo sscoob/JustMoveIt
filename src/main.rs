@@ -20,6 +20,7 @@ fn main() {
                 | "--version"
                 | "-v"
                 | "--diagnose"
+                | "--audit"
                 | "--sync-now"
                 | "--install"
                 | "--uninstall"
@@ -51,6 +52,7 @@ fn main() {
                            --install              Install per-user Start Menu shortcut\n\
                            --uninstall            Remove per-user Start Menu shortcut & registry entry\n\
                            --diagnose             Print connected WPD iPhone & archive diagnostics\n\
+                           --audit                Scan archive for exact SHA-256 duplicates\n\
                            --sync-now             Run a headless USB transfer using saved settings\n\
                            --tab <name>           Open tab (usb, wifi, organize, activity, settings)\n\
                            --start-wifi           Auto-start Wi-Fi Files Drop server on launch\n\
@@ -67,6 +69,10 @@ fn main() {
             }
             "--diagnose" => {
                 run_diagnose(&data_dir);
+                return;
+            }
+            "--audit" => {
+                run_audit(&data_dir);
                 return;
             }
             "--sync-now" => {
@@ -378,5 +384,49 @@ fn run_cli_sync(data_dir: &std::path::Path) {
         for iss in summary.issues.iter().take(10) {
             println!("  ISSUE: {iss}");
         }
+    }
+}
+
+fn run_audit(data_dir: &std::path::Path) {
+    use justmoveit::archive::scan_archive_duplicates;
+    use justmoveit::config::AppConfig;
+    use justmoveit::model::format_bytes;
+    use std::sync::atomic::AtomicBool;
+
+    let cfg = AppConfig::load(data_dir);
+    println!("Auditing archive: {}", cfg.destination_dir.display());
+    let cancel = AtomicBool::new(false);
+    let audit = scan_archive_duplicates(&cfg.destination_dir, &cancel, &mut |_| {});
+    println!(
+        "Scanned {} files ({} size-match candidates verified with SHA-256).",
+        audit.scanned_files, audit.hashed_candidates
+    );
+    if audit.groups.is_empty() {
+        println!("Zero exact duplicates found. Archive is spotless!");
+        return;
+    }
+    println!(
+        "Found {} duplicate groups ({} extra files · {} reclaimable):",
+        audit.groups.len(),
+        audit.duplicate_file_count,
+        format_bytes(audit.reclaimable_bytes)
+    );
+    for (idx, grp) in audit.groups.iter().take(20).enumerate() {
+        println!(
+            "  {}. {} ({} wasted):",
+            idx + 1,
+            grp.keep
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file"),
+            format_bytes(grp.wasted_bytes())
+        );
+        println!("     KEEP: {}", grp.keep.display());
+        for d in &grp.duplicates {
+            println!("     DUP : {}", d.display());
+        }
+    }
+    if audit.groups.len() > 20 {
+        println!("  ...and {} more groups", audit.groups.len() - 20);
     }
 }

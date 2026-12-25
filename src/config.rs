@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct AppConfig {
     pub destination_dir: PathBuf,
+    pub recent_destinations: Vec<PathBuf>,
     pub mode: TransferMode,
     pub folder_layout: FolderLayout,
     pub archive_start_year: i32,
@@ -26,6 +27,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             destination_dir: default_backup_dir(),
+            recent_destinations: Vec::new(),
             mode: TransferMode::MoveAndFreeSpace,
             folder_layout: FolderLayout::ArchiveTimeline,
             archive_start_year: 2024,
@@ -87,7 +89,19 @@ impl AppConfig {
             cfg.dark_mode = true;
             cfg.ui_version = 2;
         }
+        let current = cfg.destination_dir.clone();
+        cfg.record_destination(current);
         cfg
+    }
+
+    /// Sets `destination_dir` and records it at the front of `recent_destinations` (up to 5 unique paths).
+    pub fn record_destination(&mut self, dir: PathBuf) {
+        self.destination_dir = dir.clone();
+        let needle = dir.to_string_lossy().to_ascii_lowercase();
+        self.recent_destinations
+            .retain(|p| p.to_string_lossy().to_ascii_lowercase() != needle);
+        self.recent_destinations.insert(0, dir);
+        self.recent_destinations.truncate(5);
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
@@ -123,6 +137,7 @@ mod tests {
 
         let loaded = AppConfig::load(tmp.path());
         assert_eq!(loaded.destination_dir, cfg.destination_dir);
+        assert_eq!(loaded.recent_destinations, vec![cfg.destination_dir.clone()]);
         assert_eq!(loaded.mode, TransferMode::BackupOnly);
         assert_eq!(loaded.folder_layout, FolderLayout::ArchiveTimeline);
         assert_eq!(loaded.age_filter, AgeFilter::KeepCurrentMonth);
@@ -139,5 +154,14 @@ mod tests {
         fs::write(tmp.path().join("config.json"), "{not-json").unwrap();
         let fallback = AppConfig::load(tmp.path());
         assert_eq!(fallback.mode, TransferMode::MoveAndFreeSpace);
+
+        // Recent destinations dedupes case-insensitively and caps at 5
+        let mut rec = AppConfig::default();
+        for i in 1..=7 {
+            rec.record_destination(PathBuf::from(format!(r"D:\Archive_{i}")));
+        }
+        rec.record_destination(PathBuf::from(r"d:\archive_5"));
+        assert_eq!(rec.recent_destinations.len(), 5);
+        assert_eq!(rec.recent_destinations[0], PathBuf::from(r"d:\archive_5"));
     }
 }

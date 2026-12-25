@@ -1000,3 +1000,58 @@ fn local_pc_move_prunes_empty_nested_subdirs_and_keeps_root_and_nonempty_dirs() 
     let manifest = SyncManifest::load(&data);
     assert_eq!(manifest.activities().len(), 1);
 }
+
+#[test]
+fn wifi_drop_live_target_update_and_plus_filename_preservation() {
+    use justmoveit::wifi_drop::WifiDropServer;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest_a = tmp.path().join("archive_a");
+    let dest_b = tmp.path().join("archive_b");
+    let data = tmp.path().join("appdata");
+
+    let mut srv = WifiDropServer::start_on_addr(
+        "127.0.0.1",
+        Some(0),
+        dest_a.clone(),
+        data.clone(),
+        FolderLayout::ByType,
+        2024,
+        None,
+    )
+    .unwrap();
+    let port = srv.info.port;
+    let token = srv.info.token.clone();
+
+    let upload = |raw_header_name: &str, body: &[u8]| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let req = format!(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Token: {token}\r\nX-Filename: {raw_header_name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. Upload with literal '+' and '%20' lands in archive_a with '+' intact
+    let r1 = upload("C++%20Notes.pdf", b"cpp-notes-v1");
+    assert!(r1.contains("200 OK"), "r1={r1}");
+    assert!(dest_a.join("Files/C++ Notes.pdf").exists());
+
+    // 2. Switch destination LIVE without restarting Wi-Fi Drop server
+    srv.update_target(dest_b.clone(), FolderLayout::ByType, 2024);
+    assert_eq!(srv.current_dest_dir(), dest_b);
+
+    let r2 = upload("Budget+2026.pdf", b"budget-bytes");
+    assert!(r2.contains("200 OK"), "r2={r2}");
+    assert!(dest_b.join("Files/Budget+2026.pdf").exists());
+    assert!(!dest_a.join("Files/Budget+2026.pdf").exists());
+
+    srv.stop();
+}
