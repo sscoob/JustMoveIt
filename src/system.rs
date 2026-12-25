@@ -467,10 +467,10 @@ impl WindowsChrome {
                 DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
             };
             let use_dark: u32 = if dark { 1 } else { 0 };
-            // COLORREF is 0x00BBGGRR
-            let caption_color: u32 = if dark { 0x00090707 } else { 0x00FFFFFF };
-            let text_color: u32 = if dark { 0x00F5F3F2 } else { 0x00120F0E };
-            let border_color: u32 = if dark { 0x002B2424 } else { 0x00E0D9D6 };
+            // COLORREF is 0x00BBGGRR: match sidebar/canvas (#121317 dark, #F6F6F4 warm paper light)
+            let caption_color: u32 = if dark { 0x00171312 } else { 0x00F4F6F6 };
+            let text_color: u32 = if dark { 0x00F6F4F3 } else { 0x00141211 };
+            let border_color: u32 = if dark { 0x00322926 } else { 0x00D6DCDC };
             unsafe {
                 let _ = DwmSetWindowAttribute(
                     hwnd,

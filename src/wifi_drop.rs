@@ -679,43 +679,42 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#141416">
+<meta name="theme-color" content="#0e0f12">
 <title>JustMoveIt — Send from iPhone</title>
 <style>
-  :root {{ color-scheme:dark; --signal:#18f260; --orange:#ff581a; --muted:#acafb9; --rim:#303036; --well:#19191d; }}
+  :root {{ color-scheme:dark; --accent:#3b82f6; --caution:#ea9a3e; --muted:#9ca1ae; --rim:#262932; --well:#1c1e24; }}
   * {{ box-sizing:border-box; }}
-  body {{ margin:auto; max-width:520px; padding:calc(env(safe-area-inset-top) + 26px) max(16px,env(safe-area-inset-left)) calc(env(safe-area-inset-bottom) + 28px) max(16px,env(safe-area-inset-right)); background:#141416; color:#f5f5f7; font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; }}
+  body {{ margin:auto; max-width:520px; padding:calc(env(safe-area-inset-top) + 26px) max(16px,env(safe-area-inset-left)) calc(env(safe-area-inset-bottom) + 28px) max(16px,env(safe-area-inset-right)); background:#0e0f12; color:#f3f4f6; font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-variant-numeric:tabular-nums; }}
   header,.line,.actions {{ display:flex; align-items:center; gap:10px; }}
-  header {{ margin:0 4px 22px; font-weight:700; font-size:18px; }}
-  header::before {{ content:"→"; background:var(--signal); color:black; font-size:24px; border-radius:10px; width:36px; text-align:center; }}
-  .tag {{ margin-left:auto; font-size:11px; letter-spacing:.1em; color:var(--muted); }}
-  .tag::before {{ content:""; display:inline-block; background:var(--signal); box-shadow:0 0 9px #18f26088; border-radius:50%; width:7px; height:7px; margin-right:8px; }}
-  main {{ background:#070709; border:1px solid var(--rim); border-radius:20px; padding:22px 18px; box-shadow:inset 0 1px #ffffff14; transition:border-color .15s; }}
-  main.drag {{ border-color:var(--signal); }}
-  main::before {{ content:""; display:block; width:36px; height:3px; margin:-23px 0 22px; border-radius:2px; background:var(--signal); }}
-  h1 {{ font-size:28px; letter-spacing:-.035em; margin:0; }}
-  p {{ margin:6px 0 18px; color:var(--muted); font-size:15px; overflow-wrap:anywhere; }}
-  button,input {{ width:100%; min-height:54px; font:inherit; border:0; border-radius:12px; }}
-  button {{ cursor:pointer; touch-action:manipulation; font-weight:700; color:#000; background:var(--signal); }}
-  button:active {{ opacity:.85; }}
+  header {{ margin:0 4px 22px; font-weight:600; font-size:17px; }}
+  header::before {{ content:"→"; background:#181b22; border:1px solid #383d4a; color:var(--accent); font-size:20px; border-radius:9px; width:34px; height:34px; line-height:32px; text-align:center; }}
+  .tag {{ margin-left:auto; font-size:12px; color:var(--muted); }}
+  .tag::before {{ content:""; display:inline-block; background:var(--accent); border-radius:50%; width:7px; height:7px; margin-right:8px; }}
+  main {{ background:#16181d; border:1px solid var(--rim); border-radius:14px; padding:24px 20px; transition:border-color .15s; }}
+  main.drag {{ border-color:var(--accent); }}
+  h1 {{ font-size:24px; letter-spacing:-.025em; margin:0; font-weight:600; }}
+  p {{ margin:6px 0 18px; color:var(--muted); font-size:14.5px; overflow-wrap:anywhere; }}
+  button,input {{ width:100%; min-height:50px; font:inherit; border:0; border-radius:10px; }}
+  button {{ cursor:pointer; touch-action:manipulation; font-weight:600; color:#fff; background:var(--accent); }}
+  button:active {{ opacity:.88; }}
   button:disabled {{ background:var(--well); color:var(--muted); }}
-  #cancelBtn {{ width:auto; min-width:104px; padding:0 18px; background:var(--orange); color:#000; }}
-  :focus-visible {{ outline:2px solid white; outline-offset:3px; }}
+  #cancelBtn {{ width:auto; min-width:96px; padding:0 18px; background:var(--well); border:1px solid var(--rim); color:#f3f4f6; }}
+  :focus-visible {{ outline:2px solid var(--accent); outline-offset:3px; }}
   #pinInput {{ color:white; background:var(--well); text-align:center; font-size:24px; letter-spacing:.28em; border:1px solid var(--rim); margin-bottom:12px; }}
-  #totals {{ margin-top:22px; font-size:22px; font-weight:650; letter-spacing:-.02em; }}
+  #totals {{ margin-top:20px; font-size:19px; font-weight:600; letter-spacing:-.015em; }}
   #status,#pinErr {{ margin:4px 0 0; }}
-  .item {{ border-top:1px solid var(--rim); padding-top:16px; margin-top:16px; font-size:14px; }}
-  .name {{ flex:1; min-width:0; font-weight:600; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }}
+  .item {{ border-top:1px solid var(--rim); padding-top:14px; margin-top:14px; font-size:14px; }}
+  .name {{ flex:1; min-width:0; font-weight:500; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }}
   .size {{ color:var(--muted); }}
-  .result {{ overflow-wrap:anywhere; color:var(--signal); font-size:13px; }}
-  .err,.err .result {{ color:#ff7948; }}
-  .track {{ margin:9px 0 6px; height:7px; overflow:hidden; background:var(--well); border-radius:4px; }}
-  .bar {{ height:100%; width:0; background:var(--signal); }}
-  .err .bar {{ background:var(--orange); }}
+  .result {{ overflow-wrap:anywhere; color:var(--accent); font-size:13px; }}
+  .err,.err .result {{ color:#ef5350; }}
+  .track {{ margin:8px 0 6px; height:6px; overflow:hidden; background:var(--well); border-radius:3px; }}
+  .bar {{ height:100%; width:0; background:var(--accent); }}
+  .err .bar {{ background:#ef5350; }}
 </style>
 </head>
 <body>
-  <header>JustMoveIt <span class="tag">WI-FI DROP</span></header>
+  <header>JustMoveIt <span class="tag">Wi-Fi Files</span></header>
   <main id="card">
     <form id="pinBox">
       <h1>Connect to your PC</h1>

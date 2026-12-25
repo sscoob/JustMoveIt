@@ -22,8 +22,9 @@ use crate::system::{
 use crate::wifi_drop::{ReceivedFile, WifiDropServer, WifiEvent};
 use chrono::{Datelike, Local};
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame,
-    Layout, Margin, Pos2, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    self, Align, Button, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
+    Frame, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit,
+    Ui, Vec2,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -33,10 +34,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use widgets::{
-    alert_banner, card_header, filter_chip, hardware_button, inset_panel, oled_card,
-    paint_archive_spectrum_chart, paint_instrument_bar, paint_led_dot, paint_logo_mark,
-    paint_media_mix_bar, paint_stage_pipeline, paint_storage_reclaim_bar, pill_tag, primary_cta,
-    solid_pill_tag, tactile, telemetry_tile, Palette, Throughput,
+    alert_banner, filter_chip, ghost_button, hairline_divider, paint_archive_spectrum_chart,
+    paint_icon, paint_icon_in, paint_logo_mark, paint_media_mix_bar, paint_progress_bar,
+    paint_stage_pipeline, paint_standby_emblem, paint_status_dot, paint_storage_reclaim_bar,
+    pill_tag, primary_cta, secondary_button, stat_column, surface_panel, tactile, Icon, Palette,
+    Throughput,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,12 +50,12 @@ pub enum Tab {
     Settings,
 }
 
-const TABS: [(Tab, &str, egui::Key); 5] = [
-    (Tab::UsbSync, "USB Sync", egui::Key::Num1),
-    (Tab::WifiFiles, "Wi-Fi Files", egui::Key::Num2),
-    (Tab::OrganizePc, "Organize PC", egui::Key::Num3),
-    (Tab::Activity, "Activity", egui::Key::Num4),
-    (Tab::Settings, "Settings", egui::Key::Num5),
+const TABS: [(Tab, &str, Icon, egui::Key); 5] = [
+    (Tab::UsbSync, "USB Sync", Icon::Phone, egui::Key::Num1),
+    (Tab::WifiFiles, "Wi-Fi Files", Icon::Wifi, egui::Key::Num2),
+    (Tab::OrganizePc, "Organize PC", Icon::Folder, egui::Key::Num3),
+    (Tab::Activity, "Activity", Icon::Activity, egui::Key::Num4),
+    (Tab::Settings, "Settings", Icon::Settings, egui::Key::Num5),
 ];
 
 #[derive(Default)]
@@ -315,7 +317,12 @@ impl JustMoveItApp {
         });
     }
 
-    fn recycle_duplicate_paths(&mut self, paths: Vec<PathBuf>, expected_bytes: u64, ctx: &egui::Context) {
+    fn recycle_duplicate_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        expected_bytes: u64,
+        ctx: &egui::Context,
+    ) {
         if self.dup_scanning || self.dup_cleaning || paths.is_empty() {
             return;
         }
@@ -387,7 +394,7 @@ impl JustMoveItApp {
                 self.dup_confirm_recycle = false;
             }
             if !i.modifiers.alt && !i.modifiers.shift {
-                for (tab, _, key) in TABS {
+                for (tab, _, _, key) in TABS {
                     if i.consume_key(Modifiers::CTRL, key) {
                         self.select_tab(tab);
                     }
@@ -427,27 +434,27 @@ impl JustMoveItApp {
             egui::Order::Foreground,
             "feedback".into(),
         ));
-        let screen = ctx.screen_rect().shrink(14.0);
+        let screen = ctx.screen_rect().shrink(16.0);
         if hovering {
             let (color, text) = if self.pc_running {
-                (pal.orange, "Wait for Organize PC to finish")
+                (pal.caution, "Wait for Organize PC to finish")
             } else {
                 (pal.accent, "Drop a folder to scan in Organize PC")
             };
-            p.rect_filled(screen, 16, pal.accent_soft);
+            p.rect_filled(screen, 14, pal.accent_soft);
             p.rect_stroke(
                 screen,
-                16,
-                Stroke::new(2.0_f32, color),
-                egui::StrokeKind::Inside,
+                14,
+                Stroke::new(1.5_f32, color),
+                StrokeKind::Inside,
             );
             let galley = p.layout_no_wrap(
                 text.into(),
-                egui::FontId::proportional(18.0),
+                FontId::proportional(16.0),
                 pal.accent_ink,
             );
-            let rect = egui::Rect::from_center_size(screen.center(), galley.size());
-            p.rect_filled(rect.expand(16.0), 16, color);
+            let rect = Rect::from_center_size(screen.center(), galley.size());
+            p.rect_filled(rect.expand(16.0), 12, color);
             p.galley(rect.min, galley, pal.accent_ink);
         }
         if let Some(toast) = &self.toast {
@@ -464,30 +471,29 @@ impl JustMoveItApp {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
             let color = if toast.warning {
-                pal.orange
+                pal.caution
             } else {
                 pal.accent
             };
             let galley = p.layout_no_wrap(
                 toast.message.clone(),
-                egui::FontId::proportional(13.0),
+                FontId::proportional(12.5),
                 pal.ink,
             );
             let rect = egui::Align2::RIGHT_BOTTOM
-                .anchor_size(screen.right_bottom(), galley.size() + Vec2::new(48.0, 22.0));
-            p.rect_filled(rect, 20, pal.card);
+                .anchor_size(screen.right_bottom(), galley.size() + Vec2::new(42.0, 20.0));
+            p.rect_filled(rect, 10, pal.surface);
             p.rect_stroke(
                 rect,
-                20,
+                10,
                 Stroke::new(1.0_f32, pal.border_hi),
-                egui::StrokeKind::Inside,
+                StrokeKind::Inside,
             );
-            p.circle_filled(rect.left_center() + Vec2::new(16.0, 0.0), 4.0, color);
-            p.galley(rect.min + Vec2::new(30.0, 11.0), galley, pal.ink);
+            p.circle_filled(rect.left_center() + Vec2::new(15.0, 0.0), 3.6, color);
+            p.galley(rect.min + Vec2::new(28.0, 10.0), galley, pal.ink);
         }
     }
 
-    /// Full USB rescan (for Refresh button or switching device).
     fn trigger_scan(&mut self) {
         if self.transferring || self.scanning {
             return;
@@ -512,7 +518,6 @@ impl JustMoveItApp {
         }
     }
 
-    /// Instant (<10ms) recomputation of counts and folder preview from cached scan items (no USB wait!).
     fn recompute_plan(&mut self) {
         if self.transferring {
             return;
@@ -610,7 +615,6 @@ impl JustMoveItApp {
         if self.pc_running {
             return;
         }
-        // A superseded scan must never resume when the next scan starts.
         self.pc_cancel.store(true, Ordering::Relaxed);
         self.pc_cancel = Arc::new(AtomicBool::new(false));
         self.pc_source_dir = Some(folder.clone());
@@ -809,7 +813,6 @@ impl JustMoveItApp {
         }
         if finished_pc {
             if let Some(src) = self.pc_source_dir.clone() {
-                // Re-scan source folder WITHOUT wiping the completion summary banner!
                 self.start_pc_scan(src, ctx, false);
             }
         }
@@ -903,7 +906,8 @@ impl JustMoveItApp {
         let (tb, desired_title) = if self.transferring {
             match &self.progress {
                 Some(p) if p.total_bytes > 0 => {
-                    let pct = ((p.bytes_done as f64 / p.total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+                    let pct =
+                        ((p.bytes_done as f64 / p.total_bytes as f64) * 100.0).clamp(0.0, 100.0);
                     let mbs = p.speed_bytes_per_sec / (1024.0 * 1024.0);
                     let rem = p.total_bytes.saturating_sub(p.bytes_done);
                     let title = if p.speed_bytes_per_sec > 1.0 {
@@ -917,31 +921,40 @@ impl JustMoveItApp {
                     (TaskbarProgress::Normal(p.bytes_done, p.total_bytes), title)
                 }
                 Some(p) if p.total_items > 0 => {
-                    let pct = ((p.current_index as f64 / p.total_items as f64) * 100.0).clamp(0.0, 100.0);
+                    let pct = ((p.current_index as f64 / p.total_items as f64) * 100.0)
+                        .clamp(0.0, 100.0);
                     (
                         TaskbarProgress::Normal(p.current_index as u64, p.total_items as u64),
                         format!("JustMoveIt · {pct:.0}%"),
                     )
                 }
-                _ => (TaskbarProgress::Indeterminate, "JustMoveIt · Transferring...".to_string()),
+                _ => (
+                    TaskbarProgress::Indeterminate,
+                    "JustMoveIt · Transferring...".to_string(),
+                ),
             }
         } else if self.pc_running {
             match &self.pc_progress {
                 Some(p) if p.total_bytes > 0 => {
-                    let pct = ((p.bytes_done as f64 / p.total_bytes as f64) * 100.0).clamp(0.0, 100.0);
+                    let pct =
+                        ((p.bytes_done as f64 / p.total_bytes as f64) * 100.0).clamp(0.0, 100.0);
                     (
                         TaskbarProgress::Normal(p.bytes_done, p.total_bytes),
                         format!("JustMoveIt · Organizing {pct:.0}%"),
                     )
                 }
                 Some(p) if p.total_items > 0 => {
-                    let pct = ((p.current_index as f64 / p.total_items as f64) * 100.0).clamp(0.0, 100.0);
+                    let pct = ((p.current_index as f64 / p.total_items as f64) * 100.0)
+                        .clamp(0.0, 100.0);
                     (
                         TaskbarProgress::Normal(p.current_index as u64, p.total_items as u64),
                         format!("JustMoveIt · Organizing {pct:.0}%"),
                     )
                 }
-                _ => (TaskbarProgress::Indeterminate, "JustMoveIt · Organizing...".to_string()),
+                _ => (
+                    TaskbarProgress::Indeterminate,
+                    "JustMoveIt · Organizing...".to_string(),
+                ),
             }
         } else if self.scanning || self.pc_scanning || self.dup_scanning || self.dup_cleaning {
             (TaskbarProgress::Indeterminate, "JustMoveIt".to_string())
@@ -961,7 +974,7 @@ impl Drop for JustMoveItApp {
         if let Some((w, h)) = self.resized_window {
             let prev = self.config.initial_window_size();
             if (w - prev[0]).abs() >= 4.0 || (h - prev[1]).abs() >= 4.0 {
-                self.config.window_width = Some(w.clamp(760.0, 2400.0).round());
+                self.config.window_width = Some(w.clamp(780.0, 2400.0).round());
                 self.config.window_height = Some(h.clamp(580.0, 1600.0).round());
                 let _ = self.config.save(&self.data_dir);
             }
@@ -982,102 +995,295 @@ impl eframe::App for JustMoveItApp {
         self.handle_input(ctx);
         self.sync_windows_chrome(ctx);
         let sz = ctx.screen_rect().size();
-        if sz.x >= 760.0 && sz.y >= 580.0 {
+        if sz.x >= 780.0 && sz.y >= 580.0 {
             let initial = self.config.initial_window_size();
             if (sz.x - initial[0]).abs() >= 4.0 || (sz.y - initial[1]).abs() >= 4.0 {
                 self.resized_window = Some((sz.x, sz.y));
             }
         }
         let pal = Palette::for_mode(self.config.dark_mode);
+        let compact_rail = sz.x < 850.0;
+        let rail_w = if compact_rail { 62.0 } else { 210.0 };
 
-        // Top OLED Instrument Navigation Bar
-        egui::TopBottomPanel::top("top_bar")
-            .exact_height(54.0)
+        // Left Navigation Rail (Linear / Fluent NavigationView architecture)
+        egui::SidePanel::left("nav_rail")
+            .exact_width(rail_w)
+            .resizable(false)
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(pal.card)
-                    .inner_margin(Margin::symmetric(20, 8)),
+                    .fill(pal.sidebar)
+                    .inner_margin(Margin::symmetric(if compact_rail { 10 } else { 14 }, 16)),
             )
             .show(ctx, |ui| {
+                // Crisp 1px vertical hairline separating sidebar from main canvas
                 let panel_rect = ui.max_rect();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(panel_rect.min.x - 20.0, panel_rect.max.y + 7.5),
-                        Pos2::new(panel_rect.max.x + 20.0, panel_rect.max.y + 7.5),
-                    ],
+                let sep_x = panel_rect.max.x + if compact_rail { 9.5 } else { 13.5 };
+                ui.painter().vline(
+                    sep_x,
+                    (panel_rect.min.y - 16.0)..=(panel_rect.max.y + 16.0),
                     Stroke::new(1.0_f32, pal.border),
                 );
-                ui.horizontal_centered(|ui| {
-                    paint_logo_mark(ui, 28.0, &pal);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("JustMoveIt")
-                            .size(16.0)
-                            .strong()
-                            .color(pal.ink),
-                    );
-                    ui.add_space(4.0);
-                    pill_tag(ui, &format!("v{}", install::APP_VERSION), pal.muted, &pal);
 
-                    ui.add_space(16.0);
+                // Brand header
+                ui.horizontal(|ui| {
+                    if compact_rail {
+                        ui.add_space(7.0);
+                    }
+                    paint_logo_mark(ui, 26.0, &pal);
+                    if !compact_rail {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("JustMoveIt")
+                                .size(15.0)
+                                .strong()
+                                .color(pal.ink),
+                        );
+                    }
+                });
 
-                    // Segmented navigation rail
-                    Frame::new()
-                        .fill(pal.card_alt)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(CornerRadius::same(11))
-                        .inner_margin(Margin::symmetric(4, 3))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().interact_size.y = 28.0;
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                ui.spacing_mut().button_padding.x = 9.0;
-                                for (index, (tab, label, _)) in TABS.into_iter().enumerate() {
-                                    let active = self.tab == tab;
-                                    let fill = if active {
-                                        pal.accent
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    };
-                                    let text_col = if active { pal.accent_ink } else { pal.muted };
-                                    let btn = Button::new(
-                                        RichText::new(label).size(12.5).strong().color(text_col),
-                                    )
-                                    .fill(fill)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(Vec2::new(0.0, 28.0));
-                                    let response =
-                                        ui.add(btn).on_hover_text(format!("Ctrl+{}", index + 1));
-                                    if tactile(response, pal.accent, 8, ui) {
-                                        self.select_tab(tab);
-                                    }
-                                }
-                            });
-                        });
+                ui.add_space(22.0);
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.config.dark_mode {
-                            "Light"
-                        } else {
-                            "OLED"
-                        };
-                        if hardware_button(ui, label, &pal, 30.0) {
-                            self.config.dark_mode = !self.config.dark_mode;
-                            apply_visuals(ctx, self.config.dark_mode);
-                            self.save_config();
+                // Primary navigation items
+                for (index, (tab, label, icon, _)) in TABS.into_iter().enumerate() {
+                    let active = self.tab == tab;
+                    let live_dot = (tab == Tab::UsbSync
+                        && self
+                            .scan
+                            .device
+                            .as_ref()
+                            .is_some_and(|d| d.state == DeviceState::Ready))
+                        || (tab == Tab::WifiFiles && self.wifi_server.is_some());
+
+                    let item_h = 36.0;
+                    let item_w = ui.available_width();
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(item_w, item_h), Sense::click());
+                    let hovered = resp.hovered();
+                    let p = ui.painter();
+
+                    if active {
+                        p.rect_filled(rect, CornerRadius::same(8), pal.surface_hover);
+                        // Crisp 2.5px Swiss Cobalt active indicator pill
+                        let ind = Rect::from_min_max(
+                            Pos2::new(rect.min.x + 1.0, rect.min.y + 8.0),
+                            Pos2::new(rect.min.x + 3.5, rect.max.y - 8.0),
+                        );
+                        p.rect_filled(ind, CornerRadius::same(2), pal.accent);
+                    } else if hovered {
+                        p.rect_filled(
+                            rect,
+                            CornerRadius::same(8),
+                            pal.surface_hover.gamma_multiply(0.65),
+                        );
+                    }
+
+                    let icon_col = if active {
+                        pal.accent
+                    } else if hovered {
+                        pal.ink
+                    } else {
+                        pal.muted
+                    };
+                    let text_col = if active || hovered { pal.ink } else { pal.muted };
+
+                    if compact_rail {
+                        let ir = Rect::from_center_size(rect.center(), Vec2::splat(17.0));
+                        paint_icon_in(p, ir, icon, icon_col);
+                        if live_dot {
+                            p.circle_filled(
+                                Pos2::new(rect.max.x - 9.0, rect.min.y + 9.0),
+                                3.0,
+                                pal.accent,
+                            );
                         }
-                    });
+                    } else {
+                        let ir = Rect::from_center_size(
+                            Pos2::new(rect.min.x + 21.0, rect.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        paint_icon_in(p, ir, icon, icon_col);
+
+                        let galley = p.layout_no_wrap(
+                            label.to_string(),
+                            FontId::proportional(13.0),
+                            text_col,
+                        );
+                        p.galley(
+                            Pos2::new(rect.min.x + 37.0, rect.center().y - galley.size().y * 0.5),
+                            galley,
+                            text_col,
+                        );
+
+                        if live_dot {
+                            p.circle_filled(
+                                Pos2::new(rect.max.x - 12.0, rect.center().y),
+                                3.2,
+                                pal.accent,
+                            );
+                        }
+                    }
+
+                    let tip = if compact_rail {
+                        format!("{label} (Ctrl+{})", index + 1)
+                    } else {
+                        format!("Ctrl+{}", index + 1)
+                    };
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.select_tab(tab);
+                    }
+                    ui.add_space(3.0);
+                }
+
+                // Persistent Footer anchored cleanly at bottom of sidebar
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    // Appearance toggle + version
+                    let row_h = 32.0;
+                    let (rect, resp) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), row_h),
+                        Sense::click(),
+                    );
+                    let p = ui.painter();
+                    if resp.hovered() {
+                        p.rect_filled(rect, CornerRadius::same(8), pal.surface_hover);
+                    }
+                    let theme_icon = if self.config.dark_mode {
+                        Icon::Sun
+                    } else {
+                        Icon::Moon
+                    };
+                    let theme_lbl = if self.config.dark_mode {
+                        "Light mode"
+                    } else {
+                        "Dark mode"
+                    };
+                    if compact_rail {
+                        paint_icon_in(
+                            p,
+                            Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
+                            theme_icon,
+                            pal.muted,
+                        );
+                    } else {
+                        paint_icon_in(
+                            p,
+                            Rect::from_center_size(
+                                Pos2::new(rect.min.x + 17.0, rect.center().y),
+                                Vec2::splat(15.0),
+                            ),
+                            theme_icon,
+                            pal.muted,
+                        );
+                        let g = p.layout_no_wrap(
+                            theme_lbl.to_string(),
+                            FontId::proportional(12.5),
+                            pal.muted,
+                        );
+                        p.galley(
+                            Pos2::new(rect.min.x + 33.0, rect.center().y - g.size().y * 0.5),
+                            g,
+                            pal.muted,
+                        );
+                        let vg = p.layout_no_wrap(
+                            format!("v{}", install::APP_VERSION),
+                            FontId::monospace(10.5),
+                            pal.dim,
+                        );
+                        p.galley(
+                            Pos2::new(
+                                rect.max.x - vg.size().x - 6.0,
+                                rect.center().y - vg.size().y * 0.5,
+                            ),
+                            vg,
+                            pal.dim,
+                        );
+                    }
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("Switch to {theme_lbl}"))
+                        .clicked()
+                    {
+                        self.config.dark_mode = !self.config.dark_mode;
+                        apply_visuals(ctx, self.config.dark_mode);
+                        self.save_config();
+                    }
+
+                    if !compact_rail {
+                        ui.add_space(6.0);
+                        hairline_divider(ui, &pal);
+                        ui.add_space(8.0);
+
+                        // Archive quick status (click to open in Explorer)
+                        if let Some(free) = self.scan.dest_free_bytes {
+                            let (ar, aresp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 24.0),
+                                Sense::click(),
+                            );
+                            if aresp.hovered() {
+                                ui.painter().rect_filled(ar, CornerRadius::same(6), pal.surface_hover);
+                            }
+                            let g = ui.painter().layout_no_wrap(
+                                format!("{} free on archive", format_bytes(free)),
+                                FontId::monospace(11.0),
+                                pal.muted,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(ar.min.x + 6.0, ar.center().y - g.size().y * 0.5),
+                                g,
+                                pal.muted,
+                            );
+                            if aresp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "Open {}",
+                                    self.config.destination_dir.display()
+                                ))
+                                .clicked()
+                            {
+                                open_folder_in_explorer(&self.config.destination_dir);
+                            }
+                        }
+
+                        // Compact iPhone status row
+                        ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            let (dot, txt) = if self.transferring {
+                                (pal.accent, "Transferring...")
+                            } else if self.scanning {
+                                (pal.accent, "Scanning USB...")
+                            } else if let Some(d) = &self.scan.device {
+                                if d.state == DeviceState::Ready {
+                                    (pal.accent, d.name.as_str())
+                                } else {
+                                    (pal.caution, "iPhone locked")
+                                }
+                            } else {
+                                (pal.dim, "No iPhone")
+                            };
+                            paint_status_dot(ui, dot);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(txt).size(11.5).color(pal.muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
                 });
             });
 
-        // Main Matte Canvas
+        // Main Workspace Canvas (bounded max-width prevents 1920px stretched banners!)
+        let pad_x = if sz.x >= 1200.0 { 28 } else { 20 };
+        let pad_y = if sz.x >= 1200.0 { 22 } else { 14 };
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(pal.canvas)
-                    .inner_margin(Margin::symmetric(18, 10)),
+                    .inner_margin(Margin::symmetric(pad_x, pad_y)),
             )
             .show(ctx, |ui| {
                 let mut scroll = ScrollArea::vertical()
@@ -1093,7 +1299,12 @@ impl eframe::App for JustMoveItApp {
                     Tab::Activity => self.render_activity(ui, ctx, &pal),
                     Tab::Settings => {
                         if self.transferring {
-                            ui.label("Settings are locked during USB transfer.");
+                            ui.label(
+                                RichText::new("Settings are locked during an active USB transfer.")
+                                    .size(12.5)
+                                    .color(pal.caution),
+                            );
+                            ui.add_space(8.0);
                             ui.disable();
                         }
                         self.render_settings(ui, &pal);
@@ -1104,302 +1315,460 @@ impl eframe::App for JustMoveItApp {
     }
 }
 
+/// Centers content horizontally within `max_width` so wide/maximized monitors stay balanced & legible.
+fn centered_column(ui: &mut Ui, max_width: f32, add_contents: impl FnOnce(&mut Ui)) {
+    let avail = ui.available_width();
+    let target = avail.min(max_width).max(200.0);
+    let side = ((avail - target) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        if side > 0.5 {
+            ui.add_space(side);
+        }
+        ui.allocate_ui_with_layout(
+            Vec2::new(target, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(target);
+                add_contents(ui);
+            },
+        );
+    });
+}
+
 impl JustMoveItApp {
     fn render_usb_sync(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &Palette) {
-        ui.spacing_mut().item_spacing.y = 3.0;
-        // 1. HERO DEVICE & TELEMETRY WIDGET
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        // STATE 1: LIVE TRANSFER IN PROGRESS (focused centered studio view)
+        if let Some(p) = self.progress.clone() {
+            centered_column(ui, 720.0, |ui| {
+                self.render_progress_panel(ui, &p, pal, false);
+            });
+            return;
+        }
 
-            let (dot_col, status_tag, tag_col) = if self.transferring {
-                (pal.orange, "ACTIVE TRANSFER", pal.orange)
-            } else if self.scanning {
-                (pal.accent, "SCANNING", pal.accent)
-            } else if let Some(dev) = &self.scan.device {
-                if dev.state == DeviceState::Ready {
-                    (pal.accent, "CONNECTED", pal.accent)
-                } else {
-                    (pal.orange, "LOCKED", pal.orange)
-                }
-            } else {
-                (pal.dim, "STANDBY", pal.muted)
-            };
-
-            card_header(
-                ui,
-                pal,
-                Some(dot_col),
-                "iPhone Telemetry",
-                Some((status_tag, tag_col)),
-            );
-            ui.add_space(3.0);
-
-            if self.scanning {
-                // LIVE SCAN PROGRESS TELEMETRY
-                let sp = self.scan_progress.clone();
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+        // STATE 2: SCANNING IPHONE (focused centered progress view)
+        if self.scanning {
+            let sp = self.scan_progress.clone();
+            let avail_h = ui.available_height();
+            let top_pad = ((avail_h - 240.0) * 0.28).max(16.0);
+            ui.add_space(top_pad);
+            centered_column(ui, 560.0, |ui| {
+                surface_panel(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format_count(sp.items_found))
-                                .monospace()
-                                .size(38.0)
+                            RichText::new("Scanning iPhone")
+                                .size(19.0)
                                 .strong()
                                 .color(pal.ink),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, "Cancel", pal, 28.0) {
+                                self.worker.cancel_flag.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "{} discovered · {}",
-                                pluralize(sp.items_found, "item", "items"),
-                                format_bytes(sp.bytes_found)
-                            ))
-                            .size(12.5)
-                            .color(pal.muted),
+                            RichText::new(format_count(sp.items_found))
+                                .monospace()
+                                .size(34.0)
+                                .strong()
+                                .color(pal.ink),
                         );
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} found · {}",
+                                    pluralize(sp.items_found, "item", "items"),
+                                    format_bytes(sp.bytes_found)
+                                ))
+                                .size(13.0)
+                                .color(pal.muted),
+                            );
+                        });
                     });
-
-                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        let cancel_btn = Button::new(
-                            RichText::new("Cancel Scan").size(12.0).strong().color(pal.orange),
+                    ui.add_space(14.0);
+                    let (frac, left_lbl, right_lbl) = if sp.folders_total > 0 {
+                        let f = (sp.folders_scanned as f32 / sp.folders_total as f32).clamp(0.0, 1.0);
+                        (
+                            Some(f),
+                            format!("{} / {} folders", sp.folders_scanned, sp.folders_total),
+                            format!("{:.0}%", f * 100.0),
                         )
-                        .fill(pal.orange_soft)
-                        .stroke(Stroke::new(1.0_f32, pal.orange))
-                        .corner_radius(CornerRadius::same(9))
-                        .min_size(Vec2::new(92.0, 30.0));
-                        if ui.add(cancel_btn).clicked() {
-                            self.worker.cancel_flag.store(true, Ordering::Relaxed);
-                        }
-                    });
-                });
-
-                ui.add_space(12.0);
-
-                let (frac, left_lbl, right_lbl) = if sp.folders_total > 0 {
-                    let f = (sp.folders_scanned as f32 / sp.folders_total as f32).clamp(0.0, 1.0);
-                    (
-                        Some(f),
-                        format!("{} / {} folders", sp.folders_scanned, sp.folders_total),
-                        format!("{:.0}%", f * 100.0),
-                    )
-                } else {
-                    (None, sp.stage.clone(), "SCANNING".to_string())
-                };
-
-                paint_instrument_bar(
-                    ui,
-                    frac,
-                    34.0,
-                    pal.accent,
-                    pal,
-                    Some(&left_lbl),
-                    Some(&right_lbl),
-                );
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&sp.stage).size(12.0).strong().color(pal.ink));
+                    } else {
+                        (None, sp.stage.clone(), "Scanning".to_string())
+                    };
+                    paint_progress_bar(
+                        ui,
+                        frac,
+                        pal.accent,
+                        pal,
+                        Some(&left_lbl),
+                        Some(&right_lbl),
+                    );
                     if !sp.current_folder.is_empty() {
-                        ui.label(RichText::new("·").color(pal.dim));
+                        ui.add_space(6.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&sp.current_folder).size(11.5).color(pal.muted),
+                                RichText::new(&sp.current_folder)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.dim),
                             )
                             .truncate(),
                         );
                     }
                 });
-            } else if let Some(dev) = self.scan.device.clone() {
-                // CONNECTED DEVICE HERO READOUT
-                let mut switch_device_to: Option<String> = None;
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !self.transferring && hardware_button(ui, "Refresh USB", pal, 27.0) {
-                            self.trigger_scan();
-                        }
-                        if !self.transferring && self.scan.all_devices.len() > 1 {
-                            egui::ComboBox::from_id_salt("usb_device_picker")
-                                .selected_text(
-                                    RichText::new(format!(
-                                        "{} devices",
-                                        self.scan.all_devices.len()
-                                    ))
-                                    .size(11.5)
-                                    .color(pal.muted),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for d in &self.scan.all_devices {
-                                        let sel = d.id == dev.id;
-                                        if ui.selectable_label(sel, &d.name).clicked() && !sel {
-                                            switch_device_to = Some(d.id.clone());
-                                        }
-                                    }
-                                });
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&dev.name).size(18.0).strong().color(pal.ink),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-                });
-                if let Some(new_id) = switch_device_to {
-                    self.selected_device_id = Some(new_id);
-                    self.trigger_scan();
-                }
+            });
+            return;
+        }
 
-                if dev.state == DeviceState::Ready {
-
-                    // Oversized tabular readout + breakdown + inline Media Mix strip
-                    ui.horizontal(|ui| {
-                        let new_count = self.scan.new_items.len();
-                        ui.label(
-                            RichText::new(format_count(new_count))
-                                .monospace()
-                                .size(40.0)
-                                .strong()
-                                .color(if new_count > 0 { pal.ink } else { pal.accent }),
-                        );
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            if new_count > 0 {
-                                ui.horizontal(|ui| {
-                                    solid_pill_tag(
-                                        ui,
-                                        &format_bytes(self.scan.total_new_bytes),
-                                        pal.accent,
-                                        pal.accent_ink,
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("ready to sort").size(13.0).color(pal.muted),
-                                    );
-                                });
-                                ui.add_space(2.0);
-                                let mut parts = Vec::new();
-                                if self.scan.photo_count > 0 {
-                                    parts.push(format!(
-                                        "{} {}",
-                                        self.scan.photo_count,
-                                        pluralize(self.scan.photo_count, "photo", "photos")
-                                    ));
-                                }
-                                if self.scan.video_count > 0 {
-                                    parts.push(format!(
-                                        "{} {}",
-                                        self.scan.video_count,
-                                        pluralize(self.scan.video_count, "video", "videos")
-                                    ));
-                                }
-                                if self.scan.file_count > 0 {
-                                    parts.push(format!(
-                                        "{} {}",
-                                        self.scan.file_count,
-                                        pluralize(self.scan.file_count, "file", "files")
-                                    ));
-                                }
-                                if self.scan.sidecar_count > 0 {
-                                    parts.push(format!("{} edits", self.scan.sidecar_count));
-                                }
-                                if self.scan.total_new_bytes >= 1024 * 1024 {
-                                    let speed_bps = self
-                                        .config
-                                        .last_usb_speed_bps
-                                        .unwrap_or(25.0 * 1024.0 * 1024.0);
-                                    let est_secs =
-                                        (self.scan.total_new_bytes as f64 / speed_bps).max(1.0);
-                                    parts.push(format!("~{} est.", format_duration(est_secs)));
-                                }
-                                ui.label(
-                                    RichText::new(parts.join("  ·  "))
-                                        .size(12.0)
-                                        .color(pal.muted),
-                                );
-                                paint_media_mix_bar(
-                                    ui,
-                                    self.scan.photo_bytes,
-                                    self.scan.video_bytes,
-                                    self.scan.file_bytes,
-                                    260.0,
-                                    pal,
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new("No new items match this filter")
-                                        .size(14.0)
-                                        .strong()
-                                        .color(pal.accent),
-                                );
-                                let mut sub = Vec::new();
-                                if self.scan.filtered_out_by_age_count > 0 {
-                                    sub.push(format!(
-                                        "{} kept by filter",
-                                        self.scan.filtered_out_by_age_count
-                                    ));
-                                }
-                                if self.scan.already_synced_count + self.scan.already_in_archive_count
-                                    > 0
-                                {
-                                    sub.push(format!(
-                                        "{} already in archive",
-                                        self.scan.already_synced_count
-                                            + self.scan.already_in_archive_count
-                                    ));
-                                }
-                                if !sub.is_empty() {
-                                    ui.label(
-                                        RichText::new(sub.join("  ·  "))
-                                            .size(12.0)
-                                            .color(pal.muted),
-                                    );
-                                }
-                            }
-                        });
-                    });
-
-                    // iPhone Storage Ruler Gauge with live Before -> After Reclaim Projection
-                    if dev.storage_total_bytes > 0 {
-                        ui.add_space(2.0);
-                        let reclaim_bytes = if self.config.mode == TransferMode::MoveAndFreeSpace {
-                            self.scan.total_new_bytes
-                        } else {
-                            0
-                        };
-                        paint_storage_reclaim_bar(
-                            ui,
-                            dev.storage_total_bytes,
-                            dev.storage_free_bytes,
-                            reclaim_bytes,
-                            pal,
-                        );
-                    }
-                }
+        // STATE 3: DISCONNECTED / STANDBY (calm, centered Apple/Raycast-style empty state — NO dead gray form!)
+        if self.scan.device.is_none() {
+            let avail_h = ui.available_height();
+            let top_pad = if self.last_summary.is_some() {
+                8.0
             } else {
-                // NO IPHONE CONNECTED
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                ((avail_h - 360.0) * 0.30).max(18.0)
+            };
+            ui.add_space(top_pad);
+
+            centered_column(ui, 540.0, |ui| {
+                if let Some(summary) = self.last_summary.clone() {
+                    let (dismissed, copied) = render_summary_banner(
+                        ui,
+                        ctx,
+                        &summary,
+                        &mut self.expand_summary_issues,
+                        pal,
+                    );
+                    if copied {
+                        self.notify(ctx, "Transfer receipt copied", false);
+                    }
+                    if dismissed {
+                        self.last_summary = None;
+                        self.expand_summary_issues = false;
+                    }
+                    ui.add_space(14.0);
+                }
+
+                let mut switched_archive: Option<PathBuf> = None;
+                let mut open_wifi_tab = false;
+                let mut do_scan = false;
+
+                surface_panel(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add_space(14.0);
+
+                    ui.vertical_centered(|ui| {
+                        paint_standby_emblem(ui, pal);
+                        ui.add_space(14.0);
                         ui.label(
-                            RichText::new("Connect your iPhone via USB")
+                            RichText::new("Connect your iPhone")
                                 .size(22.0)
                                 .strong()
                                 .color(pal.ink),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "1. Plug in USB cable   ·   2. Unlock iPhone & tap Trust   ·   3. Auto-detects in 2 seconds",
+                                "Plug in with USB, unlock your screen, and tap Trust.\nJustMoveIt detects it automatically.",
                             )
-                            .size(12.5)
+                            .size(13.0)
                             .color(pal.muted),
                         );
+                        ui.add_space(20.0);
+
+                        // Focused, proportional primary CTA (NOT 1900px wide!)
+                        let btn = Button::new(
+                            RichText::new("Scan for iPhone")
+                                .size(13.5)
+                                .strong()
+                                .color(pal.accent_ink),
+                        )
+                        .fill(pal.accent)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(Vec2::new(176.0, 38.0));
+                        if tactile(ui.add(btn), Color32::from_rgba_unmultiplied(255, 255, 255, 90), 9, ui) {
+                            do_scan = true;
+                        }
+
+                        ui.add_space(6.0);
+                        if ghost_button(ui, "Or send files over Wi-Fi →", pal.muted, pal, 28.0) {
+                            open_wifi_tab = true;
+                        }
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if hardware_button(ui, "Scan Now", pal, 32.0) {
-                            self.trigger_scan();
+
+                    if let Some(err) = &self.scan_error {
+                        ui.add_space(14.0);
+                        alert_banner(ui, err, pal.danger_soft, pal.danger);
+                    }
+
+                    ui.add_space(16.0);
+                    hairline_divider(ui, pal);
+                    ui.add_space(12.0);
+
+                    // Quiet archive destination row so user can verify/change destination before plugging in
+                    switched_archive = self.render_destination_row(ui, pal);
+                });
+
+                if do_scan {
+                    self.trigger_scan();
+                }
+                if open_wifi_tab {
+                    self.select_tab(Tab::WifiFiles);
+                }
+                if let Some(folder) = switched_archive {
+                    self.config.record_destination(folder);
+                    self.archive_snap = None;
+                    self.dup_result = None;
+                    self.save_config();
+                    self.recompute_plan();
+                }
+            });
+            return;
+        }
+
+        // STATE 4: CONNECTED (Two-column split workbench on wide screens; compact single column below!)
+        let wide_split = ui.available_width() >= 920.0 && !self.scan.folder_plan.is_empty();
+        let max_w = if wide_split { 1160.0 } else { 820.0 };
+
+        centered_column(ui, max_w, |ui| {
+            // Verified Transfer Receipt (when present after a run)
+            if let Some(summary) = self.last_summary.clone() {
+                let (dismissed, copied_receipt) = render_summary_banner(
+                    ui,
+                    ctx,
+                    &summary,
+                    &mut self.expand_summary_issues,
+                    pal,
+                );
+                if copied_receipt {
+                    self.notify(ctx, "Transfer receipt copied", false);
+                }
+                if dismissed {
+                    self.last_summary = None;
+                    self.expand_summary_issues = false;
+                }
+                ui.add_space(12.0);
+            }
+
+            if wide_split {
+                let avail = ui.available_width();
+                let gap = 18.0;
+                let left_w = 516.0_f32.min(avail * 0.47);
+                let right_w = (avail - left_w - gap).max(320.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left_w);
+                            self.render_usb_controls_surface(ui, pal, true);
+                        },
+                    );
+                    ui.add_space(gap);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(right_w);
+                            self.render_usb_preview_surface(ui, pal);
+                        },
+                    );
+                });
+            } else {
+                self.render_usb_controls_surface(ui, pal, false);
+                if !self.scan.folder_plan.is_empty() && !self.plan_pending {
+                    ui.add_space(12.0);
+                    self.render_usb_preview_surface(ui, pal);
+                }
+            }
+        });
+    }
+
+    fn render_usb_controls_surface(&mut self, ui: &mut Ui, pal: &Palette, compact_vertical: bool) {
+        let Some(dev) = self.scan.device.clone() else {
+            return;
+        };
+
+        let mut switch_device_to: Option<String> = None;
+        let mut switched_archive: Option<PathBuf> = None;
+        let mut trigger_start = false;
+        let mut do_refresh = false;
+
+        surface_panel(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            // 1. Device header row
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.transferring && secondary_button(ui, "Refresh", pal, 28.0) {
+                        do_refresh = true;
+                    }
+                    if !self.transferring && self.scan.all_devices.len() > 1 {
+                        egui::ComboBox::from_id_salt("usb_device_picker")
+                            .selected_text(
+                                RichText::new(format!("{} devices", self.scan.all_devices.len()))
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            )
+                            .show_ui(ui, |ui| {
+                                for d in &self.scan.all_devices {
+                                    let sel = d.id == dev.id;
+                                    if ui.selectable_label(sel, &d.name).clicked() && !sel {
+                                        switch_device_to = Some(d.id.clone());
+                                    }
+                                }
+                            });
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let dot = if dev.state == DeviceState::Ready {
+                            pal.accent
+                        } else {
+                            pal.caution
+                        };
+                        paint_status_dot(ui, dot);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&dev.name).size(18.0).strong().color(pal.ink),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
+
+            if dev.state == DeviceState::Ready {
+                ui.add_space(8.0);
+
+                // Summary count + media mix
+                let new_count = self.scan.new_items.len();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format_count(new_count))
+                            .monospace()
+                            .size(34.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.add_space(10.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(2.0);
+                        if new_count > 0 {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format_bytes(self.scan.total_new_bytes))
+                                        .monospace()
+                                        .size(13.5)
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                                ui.label(
+                                    RichText::new("ready to sort")
+                                        .size(13.0)
+                                        .color(pal.muted),
+                                );
+                            });
+                            let mut parts = Vec::new();
+                            if self.scan.photo_count > 0 {
+                                parts.push(format!(
+                                    "{} {}",
+                                    self.scan.photo_count,
+                                    pluralize(self.scan.photo_count, "photo", "photos")
+                                ));
+                            }
+                            if self.scan.video_count > 0 {
+                                parts.push(format!(
+                                    "{} {}",
+                                    self.scan.video_count,
+                                    pluralize(self.scan.video_count, "video", "videos")
+                                ));
+                            }
+                            if self.scan.file_count > 0 {
+                                parts.push(format!(
+                                    "{} {}",
+                                    self.scan.file_count,
+                                    pluralize(self.scan.file_count, "file", "files")
+                                ));
+                            }
+                            if self.scan.sidecar_count > 0 {
+                                parts.push(format!("{} edits", self.scan.sidecar_count));
+                            }
+                            if self.scan.total_new_bytes >= 1024 * 1024 {
+                                let speed_bps = self
+                                    .config
+                                    .last_usb_speed_bps
+                                    .unwrap_or(25.0 * 1024.0 * 1024.0);
+                                let est_secs =
+                                    (self.scan.total_new_bytes as f64 / speed_bps).max(1.0);
+                                parts.push(format!("~{}", format_duration(est_secs)));
+                            }
+                            ui.label(
+                                RichText::new(parts.join("  ·  "))
+                                    .size(12.0)
+                                    .color(pal.muted),
+                            );
+                            ui.add_space(3.0);
+                            paint_media_mix_bar(
+                                ui,
+                                self.scan.photo_bytes,
+                                self.scan.video_bytes,
+                                self.scan.file_bytes,
+                                210.0,
+                                pal,
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Nothing new matches this filter")
+                                    .size(13.5)
+                                    .strong()
+                                    .color(pal.ink),
+                            );
+                            let mut sub = Vec::new();
+                            if self.scan.filtered_out_by_age_count > 0 {
+                                sub.push(format!(
+                                    "{} excluded by filter",
+                                    self.scan.filtered_out_by_age_count
+                                ));
+                            }
+                            let archived = self.scan.already_synced_count
+                                + self.scan.already_in_archive_count;
+                            if archived > 0 {
+                                sub.push(format!("{archived} already in archive"));
+                            }
+                            if !sub.is_empty() {
+                                ui.label(
+                                    RichText::new(sub.join("  ·  "))
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                );
+                            }
                         }
                     });
                 });
+
+                // Segmented storage bar with reclaim preview
+                if dev.storage_total_bytes > 0 {
+                    ui.add_space(8.0);
+                    let reclaim_bytes = if self.config.mode == TransferMode::MoveAndFreeSpace {
+                        self.scan.total_new_bytes
+                    } else {
+                        0
+                    };
+                    paint_storage_reclaim_bar(
+                        ui,
+                        dev.storage_total_bytes,
+                        dev.storage_free_bytes,
+                        reclaim_bytes,
+                        pal,
+                    );
+                }
             }
 
             if let Some(err) = &self.scan_error {
@@ -1408,626 +1777,562 @@ impl JustMoveItApp {
             }
             if let Some(warn) = &self.scan.warning {
                 ui.add_space(10.0);
-                alert_banner(ui, warn, pal.orange_soft, pal.orange);
+                alert_banner(ui, warn, pal.caution_soft, pal.caution);
             }
-        });
 
-        ui.add_space(6.0);
+            ui.add_space(if compact_vertical { 12.0 } else { 10.0 });
+            hairline_divider(ui, pal);
+            ui.add_space(if compact_vertical { 12.0 } else { 10.0 });
 
-        // 2. LIVE TRANSFER PROGRESS WIDGET (shown while transferring)
-        if let Some(p) = &self.progress {
-            self.render_progress_card(ui, p, pal, false);
-            ui.add_space(12.0);
-        }
+            // 2. Segmented Mode Switch (clean Braun/Apple rocker — no noisy badges!)
+            let is_move = self.config.mode == TransferMode::MoveAndFreeSpace;
+            let mut mode_changed = false;
+            Frame::new()
+                .fill(pal.well)
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(3))
+                .show(ui, |ui| {
+                    ui.columns(2, |cols| {
+                        if segmented_option(&mut cols[0], "Move & Free Space", is_move, pal)
+                            && !self.transferring
+                            && !is_move
+                        {
+                            self.config.mode = TransferMode::MoveAndFreeSpace;
+                            mode_changed = true;
+                        }
+                        if segmented_option(&mut cols[1], "Backup Only", !is_move, pal)
+                            && !self.transferring
+                            && is_move
+                        {
+                            self.config.mode = TransferMode::BackupOnly;
+                            mode_changed = true;
+                        }
+                    });
+                });
+            ui.add_space(5.0);
+            let mode_desc = if is_move {
+                "Copies, verifies with SHA-256, then removes originals from iPhone."
+            } else {
+                "Copies and sorts to your PC. Keeps everything untouched on iPhone."
+            };
+            ui.label(RichText::new(mode_desc).size(12.0).color(pal.muted));
+            if mode_changed {
+                self.save_config();
+                self.recompute_plan();
+            }
 
-        // 3. CONTROL DECK: MODE + FILTERS + DESTINATION
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            card_header(
-                ui,
-                pal,
-                None,
-                "Transfer Mode & Smart Filter",
-                Some((
-                    if self.config.age_filter == AgeFilter::Custom {
-                        "CUSTOM FILTER"
-                    } else {
-                        self.config.age_filter.label()
-                    },
-                    pal.accent,
-                )),
-            );
-            ui.add_space(4.0);
+            ui.add_space(10.0);
 
-            // Mode Cards (2 equal columns)
-            ui.columns(2, |cols| {
-                let is_move = self.config.mode == TransferMode::MoveAndFreeSpace;
-                if mode_tile(
-                    &mut cols[0],
-                    "Move & Free Space",
-                    "Copy, verify with SHA-256, then delete from iPhone",
-                    "FREES STORAGE",
-                    is_move,
-                    pal.orange,
-                    pal,
-                    !self.transferring,
-                ) {
-                    self.config.mode = TransferMode::MoveAndFreeSpace;
-                    self.save_config();
-                    self.recompute_plan();
-                }
-
-                let is_backup = self.config.mode == TransferMode::BackupOnly;
-                if mode_tile(
-                    &mut cols[1],
-                    "Backup Only",
-                    "Copy and sort on PC. Keep originals on iPhone.",
-                    "SAFE COPY",
-                    is_backup,
-                    pal.accent,
-                    pal,
-                    !self.transferring,
-                ) {
-                    self.config.mode = TransferMode::BackupOnly;
-                    self.save_config();
-                    self.recompute_plan();
+            // 3. Calm Filter Rows (directly on surface — ZERO nested bordered boxes!)
+            let mut filter_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Date").size(12.0).color(pal.dim));
+                ui.add_space(4.0);
+                for (f, short) in [
+                    (AgeFilter::All, "All"),
+                    (AgeFilter::KeepCurrentMonth, "Keep this month"),
+                    (AgeFilter::OlderThan30Days, "30d+"),
+                    (AgeFilter::OlderThan90Days, "90d+"),
+                    (AgeFilter::Custom, "Custom"),
+                ] {
+                    let sel = self.config.age_filter == f;
+                    if ui
+                        .add_enabled_ui(!self.transferring, |ui| filter_chip(ui, short, sel, pal))
+                        .inner
+                        && !sel
+                    {
+                        self.config.age_filter = f;
+                        filter_changed = true;
+                    }
                 }
             });
 
-            ui.add_space(5.0);
-
-            // Filter Presets + Media Type Quick Toggles inside a clean recessed panel
-            inset_panel(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-
-                let mut filter_changed = false;
-
-                // Row 1: Date filter presets (including Custom!)
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("DATE SCOPE")
-                            .size(10.5)
-                            .strong()
-                            .color(pal.dim),
-                    );
-                    ui.add_space(6.0);
-                    for f in [
-                        AgeFilter::All,
-                        AgeFilter::KeepCurrentMonth,
-                        AgeFilter::OlderThan30Days,
-                        AgeFilter::OlderThan90Days,
-                        AgeFilter::Custom,
-                    ] {
-                        let sel = self.config.age_filter == f;
-                        if ui
-                            .add_enabled_ui(!self.transferring, |ui| {
-                                filter_chip(ui, f.label(), sel, pal)
-                            })
-                            .inner
-                            && !sel
-                        {
-                            self.config.age_filter = f;
-                            filter_changed = true;
-                        }
-                    }
-                });
-
-                // Custom Filter Expanded Controls
-                if self.config.age_filter == AgeFilter::Custom {
-                    ui.add_space(3.0);
-                    Frame::new()
-                        .fill(pal.card)
-                        .stroke(Stroke::new(1.0_f32, pal.border_hi))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-
-                            // Custom date rule selector
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("RULE")
-                                        .size(10.0)
-                                        .strong()
-                                        .color(pal.dim),
-                                );
-                                ui.add_space(4.0);
-                                for dm in [
-                                    CustomDateMode::OlderThanDays,
-                                    CustomDateMode::BeforeDate,
-                                    CustomDateMode::DateRange,
-                                    CustomDateMode::AnyDate,
-                                ] {
-                                    let sel = self.config.custom_filter.date_mode == dm;
-                                    if ui
-                                        .add_enabled_ui(!self.transferring, |ui| {
-                                            filter_chip(ui, dm.label(), sel, pal)
-                                        })
-                                        .inner
-                                        && !sel
-                                    {
-                                        self.config.custom_filter.date_mode = dm;
-                                        filter_changed = true;
-                                    }
+            if self.config.age_filter == AgeFilter::Custom {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(pal.well)
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new("Rule").size(11.5).color(pal.dim));
+                            for dm in [
+                                CustomDateMode::OlderThanDays,
+                                CustomDateMode::BeforeDate,
+                                CustomDateMode::DateRange,
+                                CustomDateMode::AnyDate,
+                            ] {
+                                let sel = self.config.custom_filter.date_mode == dm;
+                                if ui
+                                    .add_enabled_ui(!self.transferring, |ui| {
+                                        filter_chip(ui, dm.label(), sel, pal)
+                                    })
+                                    .inner
+                                    && !sel
+                                {
+                                    self.config.custom_filter.date_mode = dm;
+                                    filter_changed = true;
                                 }
-                            });
-
-                            ui.add_space(2.0);
-
-                            // Rule-specific inputs
-                            match self.config.custom_filter.date_mode {
-                                CustomDateMode::OlderThanDays => {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new("Older than")
-                                                .size(12.5)
-                                                .color(pal.ink),
-                                        );
-                                        let resp = ui.add_enabled(
+                            }
+                        });
+                        ui.add_space(4.0);
+                        match self.config.custom_filter.date_mode {
+                            CustomDateMode::OlderThanDays => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Older than").size(12.0).color(pal.ink));
+                                    if ui
+                                        .add_enabled(
                                             !self.transferring,
                                             egui::DragValue::new(
                                                 &mut self.config.custom_filter.older_than_days,
                                             )
                                             .range(1..=3650)
                                             .suffix(" days"),
-                                        );
-                                        if resp.changed() {
+                                        )
+                                        .changed()
+                                    {
+                                        filter_changed = true;
+                                    }
+                                    for d in [7u32, 14, 45, 60, 180, 365] {
+                                        let lbl = format!("{d}d");
+                                        if ui
+                                            .add_enabled_ui(!self.transferring, |ui| {
+                                                filter_chip(
+                                                    ui,
+                                                    &lbl,
+                                                    self.config.custom_filter.older_than_days == d,
+                                                    pal,
+                                                )
+                                            })
+                                            .inner
+                                        {
+                                            self.config.custom_filter.older_than_days = d;
                                             filter_changed = true;
                                         }
-                                        ui.add_space(8.0);
-                                        for d in [7u32, 14, 45, 60, 180, 365] {
-                                            let lbl = format!("{d}d");
-                                            if ui
-                                                .add_enabled_ui(!self.transferring, |ui| {
-                                                    filter_chip(
-                                                        ui,
-                                                        &lbl,
-                                                        self.config.custom_filter.older_than_days
-                                                            == d,
-                                                        pal,
-                                                    )
-                                                })
-                                                .inner
-                                            {
-                                                self.config.custom_filter.older_than_days = d;
-                                                filter_changed = true;
-                                            }
-                                        }
-                                    });
-                                }
-                                CustomDateMode::BeforeDate => {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new("Items before (YYYY-MM-DD):")
-                                                .size(12.5)
-                                                .color(pal.ink),
-                                        );
-                                        let resp = ui.add_enabled(
+                                    }
+                                });
+                            }
+                            CustomDateMode::BeforeDate => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Before (YYYY-MM-DD):")
+                                            .size(12.0)
+                                            .color(pal.ink),
+                                    );
+                                    if ui
+                                        .add_enabled(
                                             !self.transferring,
                                             TextEdit::singleline(
                                                 &mut self.config.custom_filter.before_date,
                                             )
-                                            .desired_width(115.0)
-                                            .hint_text("2026-09-15"),
-                                        );
-                                        if resp.changed() {
-                                            filter_changed = true;
-                                        }
-                                        ui.label(
-                                            RichText::new("Strictly earlier than this date")
-                                                .size(11.5)
-                                                .color(pal.muted),
-                                        );
-                                    });
-                                }
-                                CustomDateMode::DateRange => {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("From:").size(12.5).color(pal.ink));
-                                        let r1 = ui.add_enabled(
-                                            !self.transferring,
-                                            TextEdit::singleline(
-                                                &mut self.config.custom_filter.from_date,
-                                            )
-                                            .desired_width(110.0)
-                                            .hint_text("2025-01-01"),
-                                        );
-                                        ui.label(RichText::new("To:").size(12.5).color(pal.ink));
-                                        let r2 = ui.add_enabled(
-                                            !self.transferring,
-                                            TextEdit::singleline(
-                                                &mut self.config.custom_filter.to_date,
-                                            )
                                             .desired_width(110.0)
                                             .hint_text("2026-09-15"),
-                                        );
-                                        if r1.changed() || r2.changed() {
-                                            filter_changed = true;
-                                        }
-                                        ui.label(
-                                            RichText::new("(inclusive)")
-                                                .size(11.5)
-                                                .color(pal.muted),
-                                        );
-                                    });
-                                }
-                                CustomDateMode::AnyDate => {
-                                    ui.label(
-                                        RichText::new(
-                                            "Includes all dates — combine with min file size or media types below.",
                                         )
-                                        .size(12.0)
-                                        .color(pal.muted),
-                                    );
-                                }
-                            }
-
-                            ui.add_space(2.0);
-
-                            // Min file size filter (great for grabbing giant videos first!)
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new("MIN SIZE")
-                                        .size(10.0)
-                                        .strong()
-                                        .color(pal.dim),
-                                );
-                                ui.add_space(4.0);
-                                for (mb, lbl) in [
-                                    (0u32, "Any"),
-                                    (10, "≥ 10 MB"),
-                                    (50, "≥ 50 MB"),
-                                    (100, "≥ 100 MB"),
-                                    (250, "≥ 250 MB"),
-                                ] {
-                                    if ui
-                                        .add_enabled_ui(!self.transferring, |ui| {
-                                            filter_chip(
-                                                ui,
-                                                lbl,
-                                                self.config.custom_filter.min_size_mb == mb,
-                                                pal,
-                                            )
-                                        })
-                                        .inner
+                                        .changed()
                                     {
-                                        self.config.custom_filter.min_size_mb = mb;
                                         filter_changed = true;
                                     }
+                                });
+                            }
+                            CustomDateMode::DateRange => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("From").size(12.0).color(pal.ink));
+                                    let r1 = ui.add_enabled(
+                                        !self.transferring,
+                                        TextEdit::singleline(
+                                            &mut self.config.custom_filter.from_date,
+                                        )
+                                        .desired_width(102.0)
+                                        .hint_text("2025-01-01"),
+                                    );
+                                    ui.label(RichText::new("to").size(12.0).color(pal.ink));
+                                    let r2 = ui.add_enabled(
+                                        !self.transferring,
+                                        TextEdit::singleline(
+                                            &mut self.config.custom_filter.to_date,
+                                        )
+                                        .desired_width(102.0)
+                                        .hint_text("2026-09-15"),
+                                    );
+                                    if r1.changed() || r2.changed() {
+                                        filter_changed = true;
+                                    }
+                                });
+                            }
+                            CustomDateMode::AnyDate => {
+                                ui.label(
+                                    RichText::new(
+                                        "All dates included — combine with size or media toggles.",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.muted),
+                                );
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(RichText::new("Min size").size(11.5).color(pal.dim));
+                            for (mb, lbl) in [
+                                (0u32, "Any"),
+                                (10, "10 MB+"),
+                                (50, "50 MB+"),
+                                (100, "100 MB+"),
+                                (250, "250 MB+"),
+                            ] {
+                                if ui
+                                    .add_enabled_ui(!self.transferring, |ui| {
+                                        filter_chip(
+                                            ui,
+                                            lbl,
+                                            self.config.custom_filter.min_size_mb == mb,
+                                            pal,
+                                        )
+                                    })
+                                    .inner
+                                {
+                                    self.config.custom_filter.min_size_mb = mb;
+                                    filter_changed = true;
                                 }
-                                let resp = ui.add_enabled(
+                            }
+                            if ui
+                                .add_enabled(
                                     !self.transferring,
                                     egui::DragValue::new(&mut self.config.custom_filter.min_size_mb)
                                         .range(0..=10_000)
                                         .suffix(" MB"),
-                                );
-                                if resp.changed() {
-                                    filter_changed = true;
-                                }
-                            });
-
-                            if let Some(err) = self.config.custom_filter.validation_error() {
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(err).size(11.5).color(pal.danger));
+                                )
+                                .changed()
+                            {
+                                filter_changed = true;
                             }
                         });
-                }
-
-                ui.add_space(3.0);
-
-                // Row 2: Instant Media Type toggles + 1-click Heavy Videos preset
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("MEDIA TYPES")
-                            .size(10.5)
-                            .strong()
-                            .color(pal.dim),
-                    );
-                    ui.add_space(6.0);
-                    if ui
-                        .add_enabled_ui(!self.transferring, |ui| {
-                            filter_chip(ui, "Photos", self.config.include_photos, pal)
-                        })
-                        .inner
-                    {
-                        self.config.include_photos = !self.config.include_photos;
-                        filter_changed = true;
-                    }
-                    if ui
-                        .add_enabled_ui(!self.transferring, |ui| {
-                            filter_chip(ui, "Videos", self.config.include_videos, pal)
-                        })
-                        .inner
-                    {
-                        self.config.include_videos = !self.config.include_videos;
-                        filter_changed = true;
-                    }
-                    if ui
-                        .add_enabled_ui(!self.transferring, |ui| {
-                            filter_chip(ui, "Files", self.config.include_other_files, pal)
-                        })
-                        .inner
-                    {
-                        self.config.include_other_files = !self.config.include_other_files;
-                        filter_changed = true;
-                    }
-
-                    ui.add_space(4.0);
-                    let heavy_active = self.config.age_filter == AgeFilter::Custom
-                        && self.config.custom_filter.date_mode == CustomDateMode::AnyDate
-                        && self.config.custom_filter.min_size_mb == 50
-                        && self.config.include_videos
-                        && !self.config.include_photos
-                        && !self.config.include_other_files;
-                    if ui
-                        .add_enabled_ui(!self.transferring, |ui| {
-                            filter_chip(ui, "Heavy Videos ≥50MB", heavy_active, pal)
-                        })
-                        .inner
-                    {
-                        if heavy_active {
-                            self.config.age_filter = AgeFilter::All;
-                            self.config.custom_filter.min_size_mb = 0;
-                            self.config.include_photos = true;
-                            self.config.include_videos = true;
-                            self.config.include_other_files = true;
-                        } else {
-                            self.config.age_filter = AgeFilter::Custom;
-                            self.config.custom_filter.date_mode = CustomDateMode::AnyDate;
-                            self.config.custom_filter.min_size_mb = 50;
-                            self.config.include_photos = false;
-                            self.config.include_videos = true;
-                            self.config.include_other_files = false;
+                        if let Some(err) = self.config.custom_filter.validation_error() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(11.5).color(pal.danger));
                         }
-                        filter_changed = true;
-                    }
-
-                    if self.scan.filtered_out_by_age_count > 0 {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{} excluded",
-                                self.scan.filtered_out_by_age_count
-                            ))
-                            .size(11.5)
-                            .color(pal.dim),
-                        );
-                    }
-                });
-
-                if filter_changed {
-                    self.save_config();
-                    self.recompute_plan();
-                }
-            });
+                    });
+            }
 
             ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new("Include").size(12.0).color(pal.dim));
+                if ui
+                    .add_enabled_ui(!self.transferring, |ui| {
+                        filter_chip(ui, "Photos", self.config.include_photos, pal)
+                    })
+                    .inner
+                {
+                    self.config.include_photos = !self.config.include_photos;
+                    filter_changed = true;
+                }
+                if ui
+                    .add_enabled_ui(!self.transferring, |ui| {
+                        filter_chip(ui, "Videos", self.config.include_videos, pal)
+                    })
+                    .inner
+                {
+                    self.config.include_videos = !self.config.include_videos;
+                    filter_changed = true;
+                }
+                if ui
+                    .add_enabled_ui(!self.transferring, |ui| {
+                        filter_chip(ui, "Files", self.config.include_other_files, pal)
+                    })
+                    .inner
+                {
+                    self.config.include_other_files = !self.config.include_other_files;
+                    filter_changed = true;
+                }
 
-            // Destination Archive Bar
-            let mut switched_archive: Option<PathBuf> = None;
-            inset_panel(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if hardware_button(ui, "Open", pal, 32.0) {
-                            if std::fs::create_dir_all(&self.config.destination_dir).is_ok() {
-                                open_folder_in_explorer(&self.config.destination_dir);
-                            } else {
-                                self.notify(ui.ctx(), "Cannot open archive folder", true);
-                            }
-                        }
-                        if !self.transferring && hardware_button(ui, "Change", pal, 32.0) {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("Choose Archive Destination Folder")
-                                .set_directory(&self.config.destination_dir)
-                                .pick_folder()
-                            {
-                                switched_archive = Some(folder);
-                            }
-                        }
-                        if !self.transferring && self.config.recent_destinations.len() > 1 {
-                            egui::ComboBox::from_id_salt("recent_archives_combo")
-                                .selected_text(RichText::new("Recent").size(12.0).color(pal.ink))
-                                .width(78.0)
-                                .show_ui(ui, |ui| {
-                                    for recent in &self.config.recent_destinations {
-                                        let sel = *recent == self.config.destination_dir;
-                                        let txt = recent.to_string_lossy();
-                                        if ui.selectable_label(sel, txt.as_ref()).clicked() && !sel {
-                                            switched_archive = Some(recent.clone());
-                                        }
-                                    }
-                                });
-                        }
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("ARCHIVE DESTINATION").size(10.5).strong().color(pal.dim));
-                                if let Some(free) = self.scan.dest_free_bytes {
-                                    pill_tag(ui, &format!("{} FREE", format_bytes(free)), pal.accent, pal);
-                                }
-                                let layout = match self.config.folder_layout {
-                                    FolderLayout::ArchiveTimeline => "Numbered months",
-                                    FolderLayout::YearMonth => "Year / month",
-                                    FolderLayout::ByType => "By type",
-                                    FolderLayout::OriginalFolders => "Original folders",
-                                };
-                                ui.label(RichText::new(layout).size(11.5).color(pal.muted))
-                                    .on_hover_text(self.config.folder_layout.short_label());
-                            });
-                            let dest = self.config.destination_dir.to_string_lossy();
-                            ui.add(egui::Label::new(RichText::new(dest.as_ref()).size(13.0).strong().color(pal.ink)).truncate())
-                                .on_hover_text(dest.as_ref());
-                        });
-                    });
-                });
+                let heavy_active = self.config.age_filter == AgeFilter::Custom
+                    && self.config.custom_filter.date_mode == CustomDateMode::AnyDate
+                    && self.config.custom_filter.min_size_mb == 50
+                    && self.config.include_videos
+                    && !self.config.include_photos
+                    && !self.config.include_other_files;
+                if ui
+                    .add_enabled_ui(!self.transferring, |ui| {
+                        filter_chip(ui, "Heavy Videos 50MB+", heavy_active, pal)
+                    })
+                    .inner
+                {
+                    if heavy_active {
+                        self.config.age_filter = AgeFilter::All;
+                        self.config.custom_filter.min_size_mb = 0;
+                        self.config.include_photos = true;
+                        self.config.include_videos = true;
+                        self.config.include_other_files = true;
+                    } else {
+                        self.config.age_filter = AgeFilter::Custom;
+                        self.config.custom_filter.date_mode = CustomDateMode::AnyDate;
+                        self.config.custom_filter.min_size_mb = 50;
+                        self.config.include_photos = false;
+                        self.config.include_videos = true;
+                        self.config.include_other_files = false;
+                    }
+                    filter_changed = true;
+                }
+
+                if self.scan.filtered_out_by_age_count > 0 {
+                    ui.label(
+                        RichText::new(format!("{} excluded", self.scan.filtered_out_by_age_count))
+                            .size(11.5)
+                            .color(pal.dim),
+                    );
+                }
             });
-            if let Some(folder) = switched_archive {
-                self.config.record_destination(folder);
-                self.archive_snap = None;
-                self.dup_result = None;
+
+            if filter_changed {
                 self.save_config();
                 self.recompute_plan();
             }
 
-            ui.add_space(6.0);
+            ui.add_space(10.0);
+            hairline_divider(ui, pal);
+            ui.add_space(10.0);
 
-            // Primary One-Click Action Button
-            let (verb, color) = match self.config.mode {
-                TransferMode::MoveAndFreeSpace => ("Move & Sort", pal.orange),
-                TransferMode::BackupOnly => ("Backup & Sort", pal.accent),
+            // 4. Destination Row
+            switched_archive = self.render_destination_row(ui, pal);
+
+            ui.add_space(12.0);
+
+            // 5. THE SINGLE PRIMARY CTA (Swiss Cobalt — unmistakable focal point!)
+            let verb = match self.config.mode {
+                TransferMode::MoveAndFreeSpace => "Move & Sort",
+                TransferMode::BackupOnly => "Backup & Sort",
             };
             let n = self.scan.new_items.len();
             let label = if self.transferring {
-                "Transfer in progress…".into()
+                "Transfer in progress...".into()
             } else if self.config.age_filter == AgeFilter::Custom
                 && self.config.custom_filter.validation_error().is_some()
             {
-                "Fix the custom dates to continue".into()
+                "Fix custom dates to continue".into()
             } else if self.scanning || self.plan_pending {
-                "Updating preview…".into()
+                "Updating preview...".into()
             } else if self.scan_error.is_some() {
                 "Refresh USB to try again".into()
-            } else if self.scan.device.is_none() {
-                format!("Connect iPhone to {verb}")
-            } else if self.scan.device.as_ref().is_some_and(|d| d.state != DeviceState::Ready) {
+            } else if dev.state != DeviceState::Ready {
                 "Unlock iPhone to continue".into()
             } else if n == 0 {
                 "No new items match this filter".into()
             } else {
-                format!("{verb} {} {}  ·  {}", format_count(n), pluralize(n, "item", "items"), format_bytes(self.scan.total_new_bytes))
+                format!(
+                    "{verb} {} {}  ·  {}",
+                    format_count(n),
+                    pluralize(n, "item", "items"),
+                    format_bytes(self.scan.total_new_bytes)
+                )
             };
-            if primary_cta(ui, &label, color, pal.accent_ink, self.can_transfer(), pal) {
-                self.start_transfer();
+            if primary_cta(ui, &label, pal.accent, pal.accent_ink, self.can_transfer(), pal) {
+                trigger_start = true;
             }
         });
 
-        // 4. VERIFIED TRANSFER RECEIPT BANNER (shown right after transfer)
-        if let Some(summary) = self.last_summary.clone() {
-            ui.add_space(8.0);
-            let (dismissed, copied_receipt) =
-                render_summary_banner(ui, ctx, &summary, &mut self.expand_summary_issues, pal);
-            if copied_receipt {
-                self.notify(ctx, "Transfer receipt copied", false);
-            }
-            if dismissed {
-                self.last_summary = None;
-                self.expand_summary_issues = false;
-            }
+        if do_refresh {
+            self.trigger_scan();
         }
-
-        // 5. LIVE CHRONOLOGICAL SORTING PREVIEW WIDGET
-        if !self.scan.folder_plan.is_empty()
-            && !self.transferring
-            && !self.scanning
-            && !self.plan_pending
-        {
-            ui.add_space(12.0);
-            oled_card(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let count = self.scan.folder_plan.len();
-                let mut badge = format!("{count} {}", pluralize(count, "FOLDER", "FOLDERS"));
-                if self.scan.new_folders_count > 0 {
-                    badge.push_str(&format!(" · {} NEW", self.scan.new_folders_count));
-                }
-                card_header(
-                    ui,
-                    pal,
-                    Some(pal.accent),
-                    "Chronological Sorting Preview",
-                    Some((&badge, pal.accent)),
-                );
-                ui.add_space(10.0);
-                render_folder_plan_rows(ui, &self.scan.folder_plan, &mut self.usb_preview, pal);
-            });
+        if let Some(new_id) = switch_device_to {
+            self.selected_device_id = Some(new_id);
+            self.trigger_scan();
+        }
+        if let Some(folder) = switched_archive {
+            self.config.record_destination(folder);
+            self.archive_snap = None;
+            self.dup_result = None;
+            self.save_config();
+            self.recompute_plan();
+        }
+        if trigger_start {
+            self.start_transfer();
         }
     }
 
-    fn render_wifi_files(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &Palette) {
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let active = self.wifi_server.is_some();
-            card_header(
-                ui,
-                pal,
-                Some(if active { pal.accent } else { pal.dim }),
-                "Wi-Fi Files Drop",
-                Some((
-                    if active { "LISTENING" } else { "OFFLINE" },
-                    if active { pal.accent } else { pal.muted },
-                )),
-            );
-            ui.add_space(10.0);
+    fn render_destination_row(&mut self, ui: &mut Ui, pal: &Palette) -> Option<PathBuf> {
+        let mut switched_archive: Option<PathBuf> = None;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if secondary_button(ui, "Open", pal, 28.0) {
+                    if std::fs::create_dir_all(&self.config.destination_dir).is_ok() {
+                        open_folder_in_explorer(&self.config.destination_dir);
+                    } else {
+                        self.notify(ui.ctx(), "Cannot open archive folder", true);
+                    }
+                }
+                if !self.transferring && secondary_button(ui, "Change", pal, 28.0) {
+                    if let Some(folder) = rfd::FileDialog::new()
+                        .set_title("Choose Archive Destination Folder")
+                        .set_directory(&self.config.destination_dir)
+                        .pick_folder()
+                    {
+                        switched_archive = Some(folder);
+                    }
+                }
+                if !self.transferring && self.config.recent_destinations.len() > 1 {
+                    egui::ComboBox::from_id_salt("recent_archives_combo")
+                        .selected_text(RichText::new("Recent").size(12.0).color(pal.ink))
+                        .width(74.0)
+                        .show_ui(ui, |ui| {
+                            for recent in &self.config.recent_destinations {
+                                let sel = *recent == self.config.destination_dir;
+                                let txt = recent.to_string_lossy();
+                                if ui.selectable_label(sel, txt.as_ref()).clicked() && !sel {
+                                    switched_archive = Some(recent.clone());
+                                }
+                            }
+                        });
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Saving to").size(12.0).color(pal.dim));
+                        if let Some(free) = self.scan.dest_free_bytes {
+                            ui.label(
+                                RichText::new(format!("·  {} free", format_bytes(free)))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            );
+                        }
+                    });
+                    let dest = self.config.destination_dir.to_string_lossy();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(dest.as_ref()).size(12.5).strong().color(pal.ink),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(dest.as_ref());
+                });
+            });
+        });
+        switched_archive
+    }
 
+    fn render_usb_preview_surface(&mut self, ui: &mut Ui, pal: &Palette) {
+        surface_panel(pal).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let count = self.scan.folder_plan.len();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if count > 1 {
+                        if filter_chip(ui, "Largest", self.usb_preview.sort_by_size, pal) {
+                            self.usb_preview.sort_by_size = true;
+                        }
+                        if filter_chip(ui, "Chronological", !self.usb_preview.sort_by_size, pal) {
+                            self.usb_preview.sort_by_size = false;
+                        }
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Folder preview")
+                                .size(15.0)
+                                .strong()
+                                .color(pal.ink),
+                        );
+                        ui.add_space(4.0);
+                        let mut meta = format!("{count} {}", pluralize(count, "folder", "folders"));
+                        if self.scan.new_folders_count > 0 {
+                            meta.push_str(&format!(" · {} new", self.scan.new_folders_count));
+                        }
+                        ui.label(RichText::new(meta).size(12.0).color(pal.muted));
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            render_folder_plan_rows(ui, &self.scan.folder_plan, &mut self.usb_preview, pal);
+        });
+    }
+
+    fn render_wifi_files(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &Palette) {
+        centered_column(ui, 820.0, |ui| {
+            let active = self.wifi_server.is_some();
+
+            // Page header directly on canvas
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Send files from your iPhone")
-                            .size(18.0)
+                        RichText::new("Wi-Fi Files")
+                            .size(22.0)
                             .strong()
                             .color(pal.ink),
                     );
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Use Safari on the same Wi-Fi network. Files go straight to your archive.",
+                            "Send photos, videos, or documents from iPhone Safari on the same Wi-Fi.",
                         )
-                        .size(12.5)
+                        .size(13.0)
                         .color(pal.muted),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let lbl = if active { "Stop Server" } else { "Start Wi-Fi Drop" };
-                    let (fill, ink) = if active {
-                        (pal.orange, pal.accent_ink)
+                    let clicked = if active {
+                        secondary_button(ui, lbl, pal, 36.0)
                     } else {
-                        (pal.accent, pal.accent_ink)
-                    };
-                    let btn = Button::new(RichText::new(lbl).size(13.0).strong().color(ink))
-                        .fill(fill)
+                        let btn = Button::new(
+                            RichText::new(lbl)
+                                .size(13.0)
+                                .strong()
+                                .color(pal.accent_ink),
+                        )
+                        .fill(pal.accent)
                         .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(10))
-                        .min_size(Vec2::new(135.0, 36.0));
-                    if tactile(ui.add(btn), pal.ink, 10, ui) {
+                        .corner_radius(CornerRadius::same(9))
+                        .min_size(Vec2::new(142.0, 36.0));
+                        tactile(
+                            ui.add(btn),
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 90),
+                            9,
+                            ui,
+                        )
+                    };
+                    if clicked {
                         self.toggle_wifi_server(ctx);
                     }
                 });
             });
 
-            if let Some(err) = &self.wifi_error {
-                ui.add_space(10.0);
-                alert_banner(ui, err, pal.danger_soft, pal.danger);
-            }
+            ui.add_space(16.0);
 
-            if let Some(srv) = &self.wifi_server {
-                let info = srv.info.clone();
-                ui.add_space(14.0);
-                inset_panel(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                if let Some(err) = &self.wifi_error {
+                    alert_banner(ui, err, pal.danger_soft, pal.danger);
+                    ui.add_space(12.0);
+                }
+
+                if let Some(srv) = &self.wifi_server {
+                    let info = srv.info.clone();
                     ui.horizontal(|ui| {
-                        // Single crisp white quiet-zone QR card for instant iPhone Camera scanning
-                        qr::paint_qr(ui, &info.url, 166.0);
-
-                        ui.add_space(16.0);
+                        qr::paint_qr(ui, &info.url, 172.0);
+                        ui.add_space(20.0);
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("SCAN WITH IPHONE CAMERA")
-                                    .size(10.5)
-                                    .strong()
-                                    .color(pal.accent),
-                            );
-                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                paint_status_dot(ui, pal.accent);
+                                ui.label(
+                                    RichText::new("Listening on local Wi-Fi")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                            });
+                            ui.add_space(6.0);
                             ui.label(
                                 RichText::new(&info.short_url)
+                                    .monospace()
                                     .size(16.0)
                                     .strong()
                                     .color(pal.ink),
                             );
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new("6-DIGIT SESSION PIN")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(pal.dim),
-                            );
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Session PIN").size(11.5).color(pal.dim));
                             let formatted_pin = if info.pin.len() == 6 {
                                 format!("{} · {}", &info.pin[..3], &info.pin[3..])
                             } else {
@@ -2038,15 +2343,15 @@ impl JustMoveItApp {
                                     .monospace()
                                     .size(30.0)
                                     .strong()
-                                    .color(pal.accent),
+                                    .color(pal.ink),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             ui.horizontal_wrapped(|ui| {
-                                if hardware_button(ui, "Copy Direct Link", pal, 30.0) {
+                                if secondary_button(ui, "Copy Direct Link", pal, 30.0) {
                                     ctx.copy_text(info.url.clone());
                                     self.notify(ctx, "Wi-Fi link copied", false);
                                 }
-                                if hardware_button(ui, "Allow in Windows Firewall", pal, 30.0) {
+                                if secondary_button(ui, "Allow in Windows Firewall", pal, 30.0) {
                                     match allow_wifi_drop_firewall() {
                                         Ok(()) => self.notify(
                                             ctx,
@@ -2057,19 +2362,14 @@ impl JustMoveItApp {
                                     }
                                 }
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("SAVING TO")
-                                        .size(10.0)
-                                        .strong()
-                                        .color(pal.dim),
-                                );
+                                ui.label(RichText::new("Saving to").size(11.5).color(pal.dim));
                                 let dest_str = self.config.destination_dir.to_string_lossy();
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(dest_str.as_ref())
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(pal.muted),
                                     )
                                     .truncate(),
@@ -2083,77 +2383,83 @@ impl JustMoveItApp {
                                         "No Wi-Fi/LAN IP detected (showing 127.0.0.1). Connect PC and iPhone to the same Wi-Fi, then restart Wi-Fi Drop.",
                                     )
                                     .size(11.5)
-                                    .color(pal.orange),
+                                    .color(pal.caution),
                                 );
                             }
                         });
                     });
-                });
-            } else {
-                ui.add_space(10.0);
-                ui.columns(3, |cols| {
-                    for (idx, (step, heading, desc)) in [
-                        ("01", "Start Server", "Generates a private LAN link and 6-digit PIN."),
-                        ("02", "Scan on iPhone", "Point Camera at the QR code — no app install needed."),
-                        ("03", "Auto-Sorted", "Photos, videos & PDFs land in numbered month folders."),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        inset_panel(pal).show(&mut cols[idx], |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(format!("STEP {step}"))
-                                    .monospace()
-                                    .size(10.0)
-                                    .strong()
-                                    .color(pal.accent),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(RichText::new(heading).size(13.5).strong().color(pal.ink));
-                            ui.add_space(2.0);
-                            ui.label(RichText::new(desc).size(11.5).color(pal.muted));
-                        });
-                    }
-                });
-            }
-        });
+                } else {
+                    ui.columns(3, |cols| {
+                        for (idx, (heading, desc)) in [
+                            ("1. Start Server", "Creates a private LAN address and 6-digit PIN."),
+                            ("2. Scan QR on iPhone", "Point iPhone Camera at the code — zero app install."),
+                            ("3. Auto-Sorted", "Files land directly in your numbered month archive."),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            cols[idx].vertical(|ui| {
+                                ui.label(
+                                    RichText::new(heading)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(pal.ink),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(desc).size(12.5).color(pal.muted));
+                            });
+                        }
+                    });
+                }
+            });
 
-        if !self.wifi_received.is_empty() {
-            ui.add_space(12.0);
-            let mut clear_received = false;
-            let total_received_bytes: u64 = self.wifi_received.iter().map(|f| f.size).sum();
-            oled_card(pal).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                card_header(
-                    ui,
-                    pal,
-                    Some(pal.accent),
-                    "Received This Session",
-                    Some((
-                        &format!(
-                            "{} {} · {}",
-                            self.wifi_received.len(),
-                            pluralize(self.wifi_received.len(), "FILE", "FILES"),
-                            format_bytes(total_received_bytes)
-                        ),
-                        pal.accent,
-                    )),
-                );
-                ui.add_space(8.0);
-                for f in &self.wifi_received {
-                    let row = inset_panel(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
+            if !self.wifi_received.is_empty() {
+                ui.add_space(14.0);
+                let mut clear_received = false;
+                let total_received_bytes: u64 = self.wifi_received.iter().map(|f| f.size).sum();
+                surface_panel(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Received this session")
+                                .size(15.0)
+                                .strong()
+                                .color(pal.ink),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} · {}",
+                                self.wifi_received.len(),
+                                pluralize(self.wifi_received.len(), "file", "files"),
+                                format_bytes(total_received_bytes)
+                            ))
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "Clear list", pal.muted, pal, 24.0) {
+                                clear_received = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    for (idx, f) in self.wifi_received.iter().enumerate() {
+                        if idx > 0 {
+                            hairline_divider(ui, pal);
+                        }
+                        let row = ui.horizontal(|ui| {
+                            ui.set_min_height(34.0);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new("Open ↗").size(11.5).color(pal.accent));
+                                ui.label(RichText::new("Open").size(11.5).color(pal.accent));
                                 ui.label(
                                     RichText::new(format_bytes(f.size))
+                                        .monospace()
                                         .size(12.0)
                                         .color(pal.muted),
                                 );
                                 if f.duplicate {
-                                    pill_tag(ui, "ALREADY SAVED", pal.muted, pal);
+                                    pill_tag(ui, "Already saved", pal.muted, pal);
                                 }
                                 pill_tag(ui, &f.relative_folder, pal.accent, pal);
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2169,30 +2475,35 @@ impl JustMoveItApp {
                                 });
                             });
                         });
-                    });
-                    if let Some(dir) = f.saved_path.parent() {
-                        let click = ui
-                            .interact(
-                                row.response.rect,
-                                row.response.id.with("wifi_open"),
-                                Sense::click(),
-                            )
-                            .on_hover_text(dir.display().to_string());
-                        if tactile(click, pal.accent, 12, ui) {
-                            open_folder_in_explorer(dir);
+                        if let Some(dir) = f.saved_path.parent() {
+                            let click = ui
+                                .interact(
+                                    row.response.rect,
+                                    row.response.id.with("wifi_open"),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(dir.display().to_string());
+                            if click.hovered() {
+                                ui.painter().rect_filled(
+                                    row.response.rect,
+                                    CornerRadius::same(6),
+                                    pal.surface_hover.gamma_multiply(0.5),
+                                );
+                            }
+                            if click
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                open_folder_in_explorer(dir);
+                            }
                         }
                     }
-                    ui.add_space(6.0);
+                });
+                if clear_received {
+                    self.wifi_received.clear();
                 }
-                ui.add_space(2.0);
-                if hardware_button(ui, "Clear Session List", pal, 28.0) {
-                    clear_received = true;
-                }
-            });
-            if clear_received {
-                self.wifi_received.clear();
             }
-        }
+        });
     }
 
     fn render_organize_pc(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &Palette) {
@@ -2206,51 +2517,28 @@ impl JustMoveItApp {
                 self.start_pc_scan(src, ctx, true);
             }
         }
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            card_header(
-                ui,
-                pal,
-                Some(if self.pc_running {
-                    pal.orange
-                } else if self.pc_scanning {
-                    pal.accent
-                } else {
-                    pal.muted
-                }),
-                "Organize Local PC Folder",
-                Some((
-                    if self.pc_running {
-                        "ORGANIZING"
-                    } else if self.pc_scanning {
-                        "SCANNING"
-                    } else {
-                        "EXIF + MP4 SORT"
-                    },
-                    pal.accent,
-                )),
-            );
-            ui.add_space(10.0);
 
+        centered_column(ui, 920.0, |ui| {
+            // Page header directly on canvas
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Drop a folder here or choose one")
-                            .size(18.0)
+                        RichText::new("Organize PC")
+                            .size(22.0)
                             .strong()
                             .color(pal.ink),
                     );
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Preview by capture date before moving or copying. Files are SHA-256 verified.",
+                            "Drop any folder onto this window or choose one to sort by EXIF & video capture date.",
                         )
-                        .size(12.5)
+                        .size(13.0)
                         .color(pal.muted),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !self.pc_running && hardware_button(ui, "Choose Folder", pal, 34.0) {
+                    if !self.pc_running && secondary_button(ui, "Choose Folder", pal, 34.0) {
                         if let Some(folder) = rfd::FileDialog::new()
                             .set_title("Choose Messy PC Folder to Organize")
                             .pick_folder()
@@ -2261,192 +2549,224 @@ impl JustMoveItApp {
                 });
             });
 
-            // One-click quick-pick chips for common Windows user media folders
-            if !self.pc_running {
-                let quick_dirs = common_user_folders();
-                if !quick_dirs.is_empty() {
-                    ui.add_space(8.0);
-                    let mut picked_quick: Option<PathBuf> = None;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("QUICK PICK")
-                                .size(10.0)
-                                .strong()
-                                .color(pal.dim),
-                        );
-                        ui.add_space(4.0);
-                        for &(label, ref path) in quick_dirs {
-                            let active = self.pc_source_dir.as_ref() == Some(path);
-                            if filter_chip(ui, label, active, pal) {
-                                picked_quick = Some(path.clone());
+            ui.add_space(14.0);
+
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+
+                if !self.pc_running {
+                    let quick_dirs = common_user_folders();
+                    if !quick_dirs.is_empty() {
+                        let mut picked_quick: Option<PathBuf> = None;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Quick pick").size(12.0).color(pal.dim));
+                            for &(label, ref path) in quick_dirs {
+                                let active = self.pc_source_dir.as_ref() == Some(path);
+                                if filter_chip(ui, label, active, pal) {
+                                    picked_quick = Some(path.clone());
+                                }
                             }
+                        });
+                        if let Some(folder) = picked_quick {
+                            self.start_pc_scan(folder, ctx, true);
                         }
-                    });
-                    if let Some(folder) = picked_quick {
-                        self.start_pc_scan(folder, ctx, true);
                     }
                 }
-            }
 
-            if let Some(src) = &self.pc_source_dir {
-                ui.add_space(10.0);
-                inset_panel(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                if let Some(src) = &self.pc_source_dir {
+                    ui.add_space(10.0);
+                    hairline_divider(ui, pal);
+                    ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("SOURCE").size(10.0).strong().color(pal.dim));
+                        ui.label(RichText::new("Source").size(12.0).color(pal.dim));
                         ui.add_space(6.0);
                         let s = src.to_string_lossy().to_string();
                         ui.add(
-                            egui::Label::new(RichText::new(&s).size(12.5).strong().color(pal.ink))
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(&s).size(12.5).strong().color(pal.ink),
+                            )
+                            .truncate(),
                         )
                         .on_hover_text(&s);
                     });
-                });
-            }
+                }
 
-            if self.pc_scanning {
-                ui.add_space(12.0);
-                let sp = self.pc_scan_progress.clone();
-                let (frac, left_lbl, right_lbl) = if sp.folders_total > 0 {
-                    let f = (sp.folders_scanned as f32 / sp.folders_total as f32).clamp(0.0, 1.0);
-                    (
-                        Some(f),
-                        format!("{} items · {}", sp.items_found, format_bytes(sp.bytes_found)),
-                        format!("{:.0}%", f * 100.0),
-                    )
-                } else {
-                    (None, sp.stage.clone(), "SCANNING".to_string())
-                };
-                paint_instrument_bar(
-                    ui,
-                    frac,
-                    32.0,
-                    pal.accent,
-                    pal,
-                    Some(&left_lbl),
-                    Some(&right_lbl),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&sp.stage).size(12.0).color(pal.muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if hardware_button(ui, "Cancel", pal, 26.0) {
-                            self.pc_cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                });
-            }
-
-            if let Some(err) = &self.pc_error {
-                ui.add_space(10.0);
-                alert_banner(ui, err, pal.danger_soft, pal.danger);
-            }
-        });
-
-        if let Some(p) = &self.pc_progress {
-            ui.add_space(12.0);
-            self.render_progress_card(ui, p, pal, true);
-        }
-
-        if let Some(summary) = self.pc_summary.clone() {
-            ui.add_space(12.0);
-            let (dismissed, copied_receipt) =
-                render_summary_banner(ui, ctx, &summary, &mut self.expand_summary_issues, pal);
-            if copied_receipt {
-                self.notify(ctx, "Transfer receipt copied", false);
-            }
-            if dismissed {
-                self.pc_summary = None;
-                self.expand_summary_issues = false;
-            }
-        }
-
-        let mut organize = None;
-        if let Some(plan) = &self.pc_plan {
-            if !self.pc_running && !self.pc_scanning {
-                ui.add_space(12.0);
-                oled_card(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    card_header(
-                        ui,
-                        pal,
-                        Some(pal.accent),
-                        "PC Folder Sort Preview",
-                        Some((
-                            &format!(
-                                "{} {} · {}",
-                                plan.items.len(),
-                                pluralize(plan.items.len(), "ITEM", "ITEMS"),
-                                format_bytes(plan.total_bytes)
-                            ),
-                            pal.accent,
-                        )),
-                    );
-                    ui.add_space(10.0);
-
-                    if plan.items.is_empty() {
-                        ui.label(
-                            RichText::new("No unsorted files found in this folder.")
-                                .size(13.0)
-                                .color(pal.muted),
-                        );
+                if self.pc_scanning {
+                    ui.add_space(12.0);
+                    let sp = self.pc_scan_progress.clone();
+                    let (frac, left_lbl, right_lbl) = if sp.folders_total > 0 {
+                        let f = (sp.folders_scanned as f32 / sp.folders_total as f32).clamp(0.0, 1.0);
+                        (
+                            Some(f),
+                            format!("{} items · {}", sp.items_found, format_bytes(sp.bytes_found)),
+                            format!("{:.0}%", f * 100.0),
+                        )
                     } else {
-                        if let Some(free) = plan.dest_free_bytes {
-                            if plan.total_bytes.saturating_add(256 * 1024 * 1024) > free {
-                                alert_banner(
-                                    ui,
-                                    &format!(
-                                        "Low free space on destination drive: {} free, {} selected. Same-drive Move & Sort needs no extra space; Copy & Sort requires free space.",
-                                        format_bytes(free),
-                                        format_bytes(plan.total_bytes)
-                                    ),
-                                    pal.orange_soft,
-                                    pal.orange,
-                                );
-                                ui.add_space(8.0);
-                            }
-                        }
-                        render_folder_plan_rows(ui, &plan.folder_plan, &mut self.pc_preview, pal);
-
-                        ui.add_space(12.0);
-                        ui.columns(2, |cols| {
-                            if primary_cta(
-                                &mut cols[0],
-                                &format!(
-                                    "Move & Sort {} {}",
-                                    plan.items.len(),
-                                    pluralize(plan.items.len(), "item", "items")
-                                ),
-                                pal.orange,
-                                pal.accent_ink,
-                                true,
-                                pal,
-                            ) {
-                                organize = Some(true);
-                            }
-                            let btn = Button::new(
-                                RichText::new("Copy & Sort (Keep Originals)")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(pal.ink),
-                            )
-                            .fill(pal.card_alt)
-                            .stroke(Stroke::new(1.0_f32, pal.border_hi))
-                            .corner_radius(CornerRadius::same(12));
-                            let width = cols[1].available_width();
-                            let copy = cols[1].add_sized([width, 46.0], btn);
-                            if tactile(copy, pal.accent, 12, &cols[1]) {
-                                organize = Some(false);
+                        (None, sp.stage.clone(), "Scanning".to_string())
+                    };
+                    paint_progress_bar(
+                        ui,
+                        frac,
+                        pal.accent,
+                        pal,
+                        Some(&left_lbl),
+                        Some(&right_lbl),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&sp.stage).size(12.0).color(pal.muted));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, "Cancel", pal, 26.0) {
+                                self.pc_cancel.store(true, Ordering::Relaxed);
                             }
                         });
-                    }
-                });
+                    });
+                }
+
+                if let Some(err) = &self.pc_error {
+                    ui.add_space(10.0);
+                    alert_banner(ui, err, pal.danger_soft, pal.danger);
+                }
+            });
+
+            if let Some(p) = self.pc_progress.clone() {
+                ui.add_space(14.0);
+                self.render_progress_panel(ui, &p, pal, true);
             }
-        }
-        if let Some(move_files) = organize {
-            self.start_pc_organize(move_files, ctx);
-        }
+
+            if let Some(summary) = self.pc_summary.clone() {
+                ui.add_space(14.0);
+                let (dismissed, copied_receipt) = render_summary_banner(
+                    ui,
+                    ctx,
+                    &summary,
+                    &mut self.expand_summary_issues,
+                    pal,
+                );
+                if copied_receipt {
+                    self.notify(ctx, "Transfer receipt copied", false);
+                }
+                if dismissed {
+                    self.pc_summary = None;
+                    self.expand_summary_issues = false;
+                }
+            }
+
+            let mut organize = None;
+            if let Some(plan) = &self.pc_plan {
+                if !self.pc_running && !self.pc_scanning {
+                    ui.add_space(14.0);
+                    surface_panel(pal).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if plan.folder_plan.len() > 1 {
+                                    if filter_chip(ui, "Largest", self.pc_preview.sort_by_size, pal)
+                                    {
+                                        self.pc_preview.sort_by_size = true;
+                                    }
+                                    if filter_chip(
+                                        ui,
+                                        "Chronological",
+                                        !self.pc_preview.sort_by_size,
+                                        pal,
+                                    ) {
+                                        self.pc_preview.sort_by_size = false;
+                                    }
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Sort preview")
+                                            .size(15.0)
+                                            .strong()
+                                            .color(pal.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {} · {}",
+                                            plan.items.len(),
+                                            pluralize(plan.items.len(), "item", "items"),
+                                            format_bytes(plan.total_bytes)
+                                        ))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                    );
+                                });
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        if plan.items.is_empty() {
+                            ui.label(
+                                RichText::new("No unsorted files found in this folder.")
+                                    .size(13.0)
+                                    .color(pal.muted),
+                            );
+                        } else {
+                            if let Some(free) = plan.dest_free_bytes {
+                                if plan.total_bytes.saturating_add(256 * 1024 * 1024) > free {
+                                    alert_banner(
+                                        ui,
+                                        &format!(
+                                            "Low free space on destination drive: {} free, {} selected. Same-drive Move & Sort needs no extra space; Copy & Sort requires free space.",
+                                            format_bytes(free),
+                                            format_bytes(plan.total_bytes)
+                                        ),
+                                        pal.caution_soft,
+                                        pal.caution,
+                                    );
+                                    ui.add_space(10.0);
+                                }
+                            }
+                            render_folder_plan_rows(
+                                ui,
+                                &plan.folder_plan,
+                                &mut self.pc_preview,
+                                pal,
+                            );
+
+                            ui.add_space(14.0);
+                            hairline_divider(ui, pal);
+                            ui.add_space(12.0);
+                            ui.columns(2, |cols| {
+                                if primary_cta(
+                                    &mut cols[0],
+                                    &format!(
+                                        "Move & Sort {} {}",
+                                        plan.items.len(),
+                                        pluralize(plan.items.len(), "item", "items")
+                                    ),
+                                    pal.accent,
+                                    pal.accent_ink,
+                                    true,
+                                    pal,
+                                ) {
+                                    organize = Some(true);
+                                }
+                                let btn = Button::new(
+                                    RichText::new("Copy & Sort (Keep Originals)")
+                                        .size(13.5)
+                                        .color(pal.ink),
+                                )
+                                .fill(pal.surface_hover)
+                                .stroke(Stroke::new(1.0_f32, pal.border_hi))
+                                .corner_radius(CornerRadius::same(10));
+                                let width = cols[1].available_width();
+                                let copy = cols[1].add_sized([width, 44.0], btn);
+                                if tactile(copy, pal.accent, 10, &cols[1]) {
+                                    organize = Some(false);
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            if let Some(move_files) = organize {
+                self.start_pc_organize(move_files, ctx);
+            }
+        });
     }
 
     fn render_activity(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &Palette) {
@@ -2466,343 +2786,326 @@ impl JustMoveItApp {
             self.refresh_archive_snapshot(ctx);
         }
 
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            card_header(ui, pal, Some(pal.accent), "Lifetime Telemetry", None);
-            ui.add_space(8.0);
-            ui.columns(3, |cols| {
-                telemetry_tile(
-                    &mut cols[0],
-                    "Synced Items",
-                    &format_count(self.total_synced_items),
-                    Some("SHA-256 verified"),
-                    Some(pal.ink),
-                    pal,
-                );
-                telemetry_tile(
-                    &mut cols[1],
-                    "Total Backed Up",
-                    &format_bytes(self.total_copied_bytes),
-                    Some("Saved to PC"),
-                    Some(pal.accent),
-                    pal,
-                );
-                telemetry_tile(
-                    &mut cols[2],
-                    "iPhone Space Freed",
-                    &format_bytes(self.total_freed_bytes),
-                    Some("Reclaimed storage"),
-                    Some(pal.orange),
-                    pal,
-                );
-            });
-        });
-
-        ui.add_space(12.0);
-
-        // ARCHIVE STORAGE SPECTRUM (Interactive OLED monthly bar chart)
+        let mut export_csv_now = false;
         let mut do_refresh_archive = false;
         let mut open_month_folder: Option<PathBuf> = None;
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let badge_txt = if self.archive_scanning {
-                "SCANNING ARCHIVE".to_string()
-            } else if let Some(snap) = &self.archive_snap {
-                format!(
-                    "{} {} · {}",
-                    snap.months.len(),
-                    pluralize(snap.months.len(), "MONTH", "MONTHS"),
-                    format_bytes(snap.total_bytes)
-                )
-            } else {
-                "READY".to_string()
-            };
-            card_header(
-                ui,
-                pal,
-                Some(pal.accent),
-                "Archive Storage Spectrum",
-                Some((&badge_txt, pal.accent)),
-            );
-            ui.add_space(6.0);
+        let mut start_dup_scan = false;
+        let mut cancel_dup_scan = false;
+        let mut recycle_job: Option<(Vec<PathBuf>, u64)> = None;
 
+        centered_column(ui, 1020.0, |ui| {
+            // Page header
             ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Activity")
+                            .size(22.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Archive growth, duplicate audit, and verified transfer history.")
+                            .size(13.0)
+                            .color(pal.muted),
+                    );
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if hardware_button(ui, "Open Archive", pal, 27.0) {
-                        open_folder_in_explorer(&self.config.destination_dir);
+                    if !self.activities.is_empty() && secondary_button(ui, "Export CSV", pal, 32.0)
+                    {
+                        export_csv_now = true;
                     }
-                    if !self.archive_scanning && hardware_button(ui, "Refresh", pal, 27.0) {
-                        do_refresh_archive = true;
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let root_str = self.config.destination_dir.to_string_lossy().to_string();
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&root_str).size(12.0).strong().color(pal.ink),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&root_str);
-                    });
                 });
             });
 
-            ui.add_space(8.0);
+            ui.add_space(16.0);
 
-            if self.archive_scanning && self.archive_snap.is_none() {
-                paint_instrument_bar(
-                    ui,
-                    None,
-                    28.0,
-                    pal.accent,
-                    pal,
-                    Some("Indexing archive months..."),
-                    Some("SCANNING"),
-                );
-            } else if let Some(snap) = &self.archive_snap {
-                if snap.months.is_empty() {
-                    inset_panel(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+            // 1. Clean 3-column Lifetime Stats Strip (ONE surface, NO nested boxes!)
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.columns(3, |cols| {
+                    stat_column(
+                        &mut cols[0],
+                        "Verified items",
+                        &format_count(self.total_synced_items),
+                        Some("SHA-256 checked"),
+                        Some(pal.ink),
+                        pal,
+                    );
+                    stat_column(
+                        &mut cols[1],
+                        "Backed up to PC",
+                        &format_bytes(self.total_copied_bytes),
+                        Some("Lifetime total"),
+                        Some(pal.accent),
+                        pal,
+                    );
+                    stat_column(
+                        &mut cols[2],
+                        "iPhone space freed",
+                        &format_bytes(self.total_freed_bytes),
+                        Some("Reclaimed storage"),
+                        Some(pal.ink),
+                        pal,
+                    );
+                });
+            });
+
+            ui.add_space(14.0);
+
+            // 2. Archive Storage Spectrum
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, "Open Archive", pal, 28.0) {
+                            open_folder_in_explorer(&self.config.destination_dir);
+                        }
+                        if !self.archive_scanning && secondary_button(ui, "Refresh", pal, 28.0) {
+                            do_refresh_archive = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Archive Storage Spectrum")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(pal.ink),
+                            );
+                            if let Some(snap) = &self.archive_snap {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {} · {}",
+                                        snap.months.len(),
+                                        pluralize(snap.months.len(), "month", "months"),
+                                        format_bytes(snap.total_bytes)
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(pal.muted),
+                                );
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(4.0);
+                let root_str = self.config.destination_dir.to_string_lossy().to_string();
+                ui.add(
+                    egui::Label::new(RichText::new(&root_str).size(12.0).color(pal.dim))
+                        .truncate(),
+                )
+                .on_hover_text(&root_str);
+
+                ui.add_space(10.0);
+
+                if self.archive_scanning && self.archive_snap.is_none() {
+                    paint_progress_bar(
+                        ui,
+                        None,
+                        pal.accent,
+                        pal,
+                        Some("Indexing archive months..."),
+                        None,
+                    );
+                } else if let Some(snap) = &self.archive_snap {
+                    if snap.months.is_empty() {
                         ui.label(
                             RichText::new(
-                                "No archived month folders with files yet. Once you run USB Sync, Wi-Fi Drop, or Organize PC, every month lights up here.",
+                                "No archived month folders yet. Run USB Sync, Wi-Fi Files, or Organize PC to populate your timeline.",
                             )
                             .size(12.5)
                             .color(pal.muted),
                         );
-                    });
-                } else {
-                    // Compact legend + media mix bar above the spectrum
-                    ui.horizontal_wrapped(|ui| {
-                        pill_tag(
-                            ui,
-                            &format!(
-                                "{} {}",
-                                format_count(snap.photo_count),
-                                pluralize(snap.photo_count, "PHOTO", "PHOTOS")
-                            ),
-                            pal.accent,
-                            pal,
-                        );
-                        pill_tag(
-                            ui,
-                            &format!(
-                                "{} {}",
-                                format_count(snap.video_count),
-                                pluralize(snap.video_count, "VIDEO", "VIDEOS")
-                            ),
-                            pal.orange,
-                            pal,
-                        );
-                        if snap.file_count > 0 {
-                            pill_tag(
+                    } else {
+                        // Calm color-dot legend
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            legend_dot(
                                 ui,
+                                pal.accent,
                                 &format!(
                                     "{} {}",
-                                    format_count(snap.file_count),
-                                    pluralize(snap.file_count, "FILE", "FILES")
+                                    format_count(snap.photo_count),
+                                    pluralize(snap.photo_count, "photo", "photos")
                                 ),
-                                pal.muted,
                                 pal,
                             );
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("Hover a bar to inspect · Click to open folder")
-                                    .size(11.0)
-                                    .color(pal.dim),
+                            legend_dot(
+                                ui,
+                                pal.caution,
+                                &format!(
+                                    "{} {}",
+                                    format_count(snap.video_count),
+                                    pluralize(snap.video_count, "video", "videos")
+                                ),
+                                pal,
                             );
+                            if snap.file_count > 0 {
+                                legend_dot(
+                                    ui,
+                                    pal.neutral_series,
+                                    &format!(
+                                        "{} {}",
+                                        format_count(snap.file_count),
+                                        pluralize(snap.file_count, "file", "files")
+                                    ),
+                                    pal,
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("Hover to inspect · Click to open")
+                                        .size(11.5)
+                                        .color(pal.dim),
+                                );
+                            });
                         });
-                    });
-                    ui.add_space(6.0);
-                    paint_media_mix_bar(
-                        ui,
-                        snap.photo_bytes,
-                        snap.video_bytes,
-                        snap.file_bytes,
-                        ui.available_width(),
-                        pal,
-                    );
-                    ui.add_space(8.0);
-                    open_month_folder = paint_archive_spectrum_chart(ui, &snap.months, pal);
-                }
-            }
-        });
-        if do_refresh_archive {
-            self.refresh_archive_snapshot(ctx);
-        }
-        if let Some(dir) = open_month_folder {
-            open_folder_in_explorer(&dir);
-        }
-
-        ui.add_space(12.0);
-
-        // ARCHIVE DUPLICATE AUDIT & SAFE RECYCLE BIN CLEANUP
-        let mut start_dup_scan = false;
-        let mut cancel_dup_scan = false;
-        let mut recycle_job: Option<(Vec<PathBuf>, u64)> = None;
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let (dot_col, badge_txt, badge_col) = if self.dup_cleaning {
-                (pal.orange, "MOVING TO RECYCLE BIN".to_string(), pal.orange)
-            } else if self.dup_scanning {
-                (pal.accent, "VERIFYING SHA-256".to_string(), pal.accent)
-            } else if let Some(res) = &self.dup_result {
-                if res.groups.is_empty() {
-                    (pal.accent, "SPOTLESS".to_string(), pal.accent)
-                } else {
-                    (
-                        pal.orange,
-                        format!(
-                            "{} {} · {} RECLAIMABLE",
-                            res.duplicate_file_count,
-                            pluralize(res.duplicate_file_count, "DUP", "DUPS"),
-                            format_bytes(res.reclaimable_bytes)
-                        ),
-                        pal.orange,
-                    )
-                }
-            } else {
-                (pal.dim, "SHA-256 AUDIT".to_string(), pal.muted)
-            };
-
-            card_header(
-                ui,
-                pal,
-                Some(dot_col),
-                "Archive Duplicate Audit",
-                Some((&badge_txt, badge_col)),
-            );
-            ui.add_space(6.0);
-
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.dup_scanning {
-                        if hardware_button(ui, "Cancel", pal, 28.0) {
-                            cancel_dup_scan = true;
-                        }
-                    } else if !self.dup_cleaning
-                        && hardware_button(
-                            ui,
-                            if self.dup_result.is_some() {
-                                "Re-Scan Archive"
-                            } else {
-                                "Scan for Duplicates"
-                            },
-                            pal,
-                            28.0,
-                        )
-                    {
-                        start_dup_scan = true;
+                        ui.add_space(8.0);
+                        open_month_folder = paint_archive_spectrum_chart(ui, &snap.months, pal);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(
-                                    "2-pass size + SHA-256 audit. Originals stay untouched; duplicates move safely to the Windows Recycle Bin.",
-                                )
-                                .size(12.0)
-                                .color(pal.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
-                });
+                }
             });
 
-            if self.dup_scanning {
-                ui.add_space(8.0);
-                let p = &self.dup_progress;
-                let (frac, left_lbl, right_lbl) = if p.candidates_total > 0 {
-                    let f = (p.hashed_files as f32 / p.candidates_total as f32).clamp(0.0, 1.0);
-                    (
-                        Some(f),
-                        format!(
-                            "{} ({} / {} size matches)",
-                            p.stage, p.hashed_files, p.candidates_total
-                        ),
-                        format!("{:.0}%", f * 100.0),
+            ui.add_space(14.0);
+
+            // 3. Duplicate Audit & Safe Recycle Bin Cleanup
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.dup_scanning {
+                            if secondary_button(ui, "Cancel", pal, 28.0) {
+                                cancel_dup_scan = true;
+                            }
+                        } else if !self.dup_cleaning
+                            && secondary_button(
+                                ui,
+                                if self.dup_result.is_some() {
+                                    "Re-Scan"
+                                } else {
+                                    "Scan for Duplicates"
+                                },
+                                pal,
+                                28.0,
+                            )
+                        {
+                            start_dup_scan = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Duplicate Audit")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(pal.ink),
+                            );
+                            if let Some(res) = &self.dup_result {
+                                if res.groups.is_empty() {
+                                    pill_tag(ui, "Spotless", pal.accent, pal);
+                                } else {
+                                    pill_tag(
+                                        ui,
+                                        &format!(
+                                            "{} {} · {}",
+                                            res.duplicate_file_count,
+                                            pluralize(res.duplicate_file_count, "extra", "extras"),
+                                            format_bytes(res.reclaimable_bytes)
+                                        ),
+                                        pal.caution,
+                                        pal,
+                                    );
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(
+                        "2-pass size and SHA-256 verification. Originals stay untouched; duplicates move to the Windows Recycle Bin.",
                     )
-                } else {
-                    (
+                    .size(12.0)
+                    .color(pal.muted),
+                );
+
+                if self.dup_scanning {
+                    ui.add_space(10.0);
+                    let p = &self.dup_progress;
+                    let (frac, left_lbl, right_lbl) = if p.candidates_total > 0 {
+                        let f = (p.hashed_files as f32 / p.candidates_total as f32).clamp(0.0, 1.0);
+                        (
+                            Some(f),
+                            format!(
+                                "{} ({} / {} matches)",
+                                p.stage, p.hashed_files, p.candidates_total
+                            ),
+                            format!("{:.0}%", f * 100.0),
+                        )
+                    } else {
+                        (
+                            None,
+                            format!("{} ({} indexed)", p.stage, format_count(p.scanned_files)),
+                            "Scanning".to_string(),
+                        )
+                    };
+                    paint_progress_bar(
+                        ui,
+                        frac,
+                        pal.accent,
+                        pal,
+                        Some(&left_lbl),
+                        Some(&right_lbl),
+                    );
+                } else if self.dup_cleaning {
+                    ui.add_space(10.0);
+                    paint_progress_bar(
+                        ui,
                         None,
-                        format!("{} ({} files indexed)", p.stage, format_count(p.scanned_files)),
-                        "SCANNING".to_string(),
-                    )
-                };
-                paint_instrument_bar(
-                    ui,
-                    frac,
-                    28.0,
-                    pal.accent,
-                    pal,
-                    Some(&left_lbl),
-                    Some(&right_lbl),
-                );
-            } else if self.dup_cleaning {
-                ui.add_space(8.0);
-                paint_instrument_bar(
-                    ui,
-                    None,
-                    28.0,
-                    pal.orange,
-                    pal,
-                    Some("Moving verified duplicates to Windows Recycle Bin..."),
-                    Some("CLEANING"),
-                );
-            } else if let Some(res) = &self.dup_result {
-                ui.add_space(8.0);
-                if res.groups.is_empty() {
-                    inset_panel(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                        pal.caution,
+                        pal,
+                        Some("Moving verified duplicates to Windows Recycle Bin..."),
+                        None,
+                    );
+                } else if let Some(res) = &self.dup_result {
+                    ui.add_space(10.0);
+                    hairline_divider(ui, pal);
+                    ui.add_space(10.0);
+                    if res.groups.is_empty() {
                         ui.label(
                             RichText::new(format!(
-                                "Zero exact duplicates found across {} archived files.",
+                                "No exact duplicates found across {} archived files.",
                                 format_count(res.scanned_files)
                             ))
                             .size(12.5)
-                            .strong()
-                            .color(pal.accent),
+                            .color(pal.ink),
                         );
-                    });
-                } else {
-                    // Action strip: Recycle All (with 2-click confirmation)
-                    inset_panel(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
+                    } else {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} duplicate {} ({} extra {}) · {} reclaimable",
+                                    "{} duplicate {} · {} reclaimable",
                                     res.groups.len(),
                                     pluralize(res.groups.len(), "group", "groups"),
-                                    res.duplicate_file_count,
-                                    pluralize(res.duplicate_file_count, "file", "files"),
                                     format_bytes(res.reclaimable_bytes)
                                 ))
-                                .size(12.5)
+                                .size(13.0)
                                 .strong()
                                 .color(pal.ink),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !self.dup_confirm_recycle {
-                                    let btn = Button::new(
-                                        RichText::new(format!(
+                                    if secondary_button(
+                                        ui,
+                                        &format!(
                                             "Move {} to Recycle Bin",
                                             res.duplicate_file_count
-                                        ))
-                                        .size(12.0)
-                                        .strong()
-                                        .color(pal.accent_ink),
-                                    )
-                                    .fill(pal.orange)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(9))
-                                    .min_size(Vec2::new(0.0, 28.0));
-                                    if tactile(ui.add(btn), pal.ink, 9, ui) {
+                                        ),
+                                        pal,
+                                        28.0,
+                                    ) {
                                         self.dup_confirm_recycle = true;
                                     }
                                 } else {
-                                    if hardware_button(ui, "Cancel", pal, 28.0) {
+                                    if secondary_button(ui, "Cancel", pal, 28.0) {
                                         self.dup_confirm_recycle = false;
                                     }
                                     let confirm_btn = Button::new(
@@ -2813,9 +3116,9 @@ impl JustMoveItApp {
                                     )
                                     .fill(pal.danger)
                                     .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(9))
+                                    .corner_radius(CornerRadius::same(8))
                                     .min_size(Vec2::new(0.0, 28.0));
-                                    if tactile(ui.add(confirm_btn), pal.ink, 9, ui) {
+                                    if tactile(ui.add(confirm_btn), pal.ink, 8, ui) {
                                         let all_dups: Vec<PathBuf> = res
                                             .groups
                                             .iter()
@@ -2826,17 +3129,18 @@ impl JustMoveItApp {
                                 }
                             });
                         });
-                    });
 
-                    ui.add_space(6.0);
-                    let limit = if self.dup_show_all {
-                        res.groups.len()
-                    } else {
-                        6
-                    };
-                    for grp in res.groups.iter().take(limit) {
-                        inset_panel(pal).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                        ui.add_space(8.0);
+                        let limit = if self.dup_show_all {
+                            res.groups.len()
+                        } else {
+                            6
+                        };
+                        for (gidx, grp) in res.groups.iter().take(limit).enumerate() {
+                            if gidx > 0 {
+                                hairline_divider(ui, pal);
+                            }
+                            ui.add_space(4.0);
                             let rel_keep = grp
                                 .keep
                                 .strip_prefix(&res.root)
@@ -2844,28 +3148,26 @@ impl JustMoveItApp {
                                 .to_string_lossy();
                             ui.horizontal(|ui| {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if hardware_button(ui, "Recycle", pal, 24.0) {
+                                    if secondary_button(ui, "Recycle", pal, 24.0) {
                                         recycle_job =
                                             Some((grp.duplicates.clone(), grp.wasted_bytes()));
                                     }
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} wasted",
+                                            "{} extra",
                                             format_bytes(grp.wasted_bytes())
                                         ))
                                         .monospace()
                                         .size(11.5)
-                                        .strong()
-                                        .color(pal.orange),
+                                        .color(pal.caution),
                                     );
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        pill_tag(ui, "KEEP", pal.accent, pal);
+                                        pill_tag(ui, "Keep", pal.accent, pal);
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(rel_keep.as_ref())
                                                     .monospace()
                                                     .size(11.5)
-                                                    .strong()
                                                     .color(pal.ink),
                                             )
                                             .truncate(),
@@ -2875,34 +3177,20 @@ impl JustMoveItApp {
                                 });
                             });
                             for dup in &grp.duplicates {
-                                ui.add_space(2.0);
                                 let rel_dup = dup
                                     .strip_prefix(&res.root)
                                     .unwrap_or(dup)
                                     .to_string_lossy();
                                 ui.horizontal(|ui| {
-                                    ui.add_space(8.0);
+                                    ui.add_space(12.0);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(dir) = dup.parent() {
-                                            let open_btn = ui
-                                                .add(
-                                                    Button::new(
-                                                        RichText::new("Open ↗")
-                                                            .size(11.0)
-                                                            .color(pal.accent),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .on_hover_text(dir.display().to_string());
-                                            if open_btn
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
+                                            if ghost_button(ui, "Open", pal.accent, pal, 20.0) {
                                                 open_folder_in_explorer(dir);
                                             }
                                         }
                                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                            pill_tag(ui, "DUP", pal.orange, pal);
+                                            pill_tag(ui, "Dup", pal.caution, pal);
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(rel_dup.as_ref())
@@ -2917,22 +3205,163 @@ impl JustMoveItApp {
                                     });
                                 });
                             }
-                        });
-                        ui.add_space(4.0);
-                    }
-                    if res.groups.len() > 6 {
-                        let lbl = if self.dup_show_all {
-                            "Show top 6 groups".to_string()
-                        } else {
-                            format!("Show all {} duplicate groups", res.groups.len())
-                        };
-                        if hardware_button(ui, &lbl, pal, 26.0) {
-                            self.dup_show_all = !self.dup_show_all;
+                            ui.add_space(4.0);
+                        }
+                        if res.groups.len() > 6 {
+                            ui.add_space(4.0);
+                            let lbl = if self.dup_show_all {
+                                "Show top 6 groups".to_string()
+                            } else {
+                                format!("Show all {} groups", res.groups.len())
+                            };
+                            if secondary_button(ui, &lbl, pal, 26.0) {
+                                self.dup_show_all = !self.dup_show_all;
+                            }
                         }
                     }
                 }
-            }
+            });
+
+            ui.add_space(14.0);
+
+            // 4. Transfer History (hairline list inside ONE surface)
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Transfer History")
+                            .size(15.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {}",
+                            self.activities.len(),
+                            pluralize(self.activities.len(), "run", "runs")
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(pal.muted),
+                    );
+                });
+                ui.add_space(8.0);
+
+                if self.activities.is_empty() {
+                    ui.label(
+                        RichText::new("No transfers recorded yet.")
+                            .size(13.0)
+                            .color(pal.muted),
+                    );
+                } else {
+                    let limit = if self.show_all_activity {
+                        self.activities.len()
+                    } else {
+                        30
+                    };
+                    for (idx, rec) in self.activities.iter().rev().take(limit).enumerate() {
+                        if idx > 0 {
+                            hairline_divider(ui, pal);
+                        }
+                        let dest_path = Path::new(&rec.destination);
+                        let can_open = !rec.destination.is_empty() && dest_path.is_dir();
+                        let row = ui.horizontal(|ui| {
+                            ui.set_min_height(44.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&rec.action)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("·  {}", rec.source))
+                                            .size(12.0)
+                                            .color(pal.muted),
+                                    );
+                                    if rec.warnings > 0 {
+                                        pill_tag(
+                                            ui,
+                                            &format!("{} warn", rec.warnings),
+                                            pal.caution,
+                                            pal,
+                                        );
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}  ·  {} copied  ·  {} freed",
+                                        format_count(rec.item_count),
+                                        pluralize(rec.item_count, "item", "items"),
+                                        format_bytes(rec.bytes_moved),
+                                        format_bytes(rec.bytes_freed)
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(pal.dim),
+                                );
+                                ui.add_space(4.0);
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if can_open {
+                                    ui.label(RichText::new("Open").size(11.5).color(pal.accent));
+                                    ui.add_space(8.0);
+                                }
+                                let local_t = rec.timestamp.with_timezone(&Local);
+                                ui.label(
+                                    RichText::new(local_t.format("%b %d, %H:%M").to_string())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.dim),
+                                );
+                            });
+                        });
+                        if can_open {
+                            let click = ui
+                                .interact(
+                                    row.response.rect,
+                                    row.response.id.with("act_open"),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(&rec.destination);
+                            if click.hovered() {
+                                ui.painter().rect_filled(
+                                    row.response.rect,
+                                    CornerRadius::same(6),
+                                    pal.surface_hover.gamma_multiply(0.5),
+                                );
+                            }
+                            if click
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                open_folder_in_explorer(dest_path);
+                            }
+                        }
+                    }
+                    if self.activities.len() > 30 {
+                        ui.add_space(8.0);
+                        let lbl = if self.show_all_activity {
+                            "Show recent 30 runs".to_string()
+                        } else {
+                            format!("Show all {} runs", self.activities.len())
+                        };
+                        if secondary_button(ui, &lbl, pal, 28.0) {
+                            self.show_all_activity = !self.show_all_activity;
+                        }
+                    }
+                }
+            });
         });
+
+        if do_refresh_archive {
+            self.refresh_archive_snapshot(ctx);
+        }
+        if let Some(dir) = open_month_folder {
+            open_folder_in_explorer(&dir);
+        }
         if start_dup_scan {
             self.start_duplicate_audit(ctx);
         }
@@ -2942,127 +3371,6 @@ impl JustMoveItApp {
         if let Some((paths, bytes)) = recycle_job {
             self.recycle_duplicate_paths(paths, bytes, ctx);
         }
-
-        ui.add_space(12.0);
-
-        let mut export_csv_now = false;
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            card_header(
-                ui,
-                pal,
-                None,
-                "Transfer History",
-                Some((&format!("{} RUNS", self.activities.len()), pal.muted)),
-            );
-            ui.add_space(8.0);
-
-            if self.activities.is_empty() {
-                ui.label(
-                    RichText::new("No transfers recorded yet.")
-                        .size(13.0)
-                        .color(pal.muted),
-                );
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Click any row to open its destination folder.")
-                            .size(11.5)
-                            .color(pal.dim),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if hardware_button(ui, "Export CSV", pal, 26.0) {
-                            export_csv_now = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                let limit = if self.show_all_activity {
-                    self.activities.len()
-                } else {
-                    30
-                };
-                for rec in self.activities.iter().rev().take(limit) {
-                    let dest_path = Path::new(&rec.destination);
-                    let can_open = !rec.destination.is_empty() && dest_path.is_dir();
-                    let row = inset_panel(pal).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&rec.action)
-                                            .size(13.5)
-                                            .strong()
-                                            .color(pal.ink),
-                                    );
-                                    ui.add_space(6.0);
-                                    pill_tag(ui, &rec.source, pal.muted, pal);
-                                    if rec.warnings > 0 {
-                                        ui.add_space(4.0);
-                                        pill_tag(
-                                            ui,
-                                            &format!("{} WARN", rec.warnings),
-                                            pal.orange,
-                                            pal,
-                                        );
-                                    }
-                                });
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {}  ·  {} copied  ·  {} freed",
-                                        format_count(rec.item_count),
-                                        pluralize(rec.item_count, "item", "items"),
-                                        format_bytes(rec.bytes_moved),
-                                        format_bytes(rec.bytes_freed)
-                                    ))
-                                    .size(12.0)
-                                    .color(pal.muted),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if can_open {
-                                    ui.label(
-                                        RichText::new("Open ↗").size(11.5).color(pal.accent),
-                                    );
-                                    ui.add_space(8.0);
-                                }
-                                let local_t = rec.timestamp.with_timezone(&Local);
-                                ui.label(
-                                    RichText::new(local_t.format("%b %d, %H:%M").to_string())
-                                        .size(11.5)
-                                        .color(pal.dim),
-                                );
-                            });
-                        });
-                    });
-                    if can_open {
-                        let click = ui
-                            .interact(
-                                row.response.rect,
-                                row.response.id.with("act_open"),
-                                Sense::click(),
-                            )
-                            .on_hover_text(&rec.destination);
-                        if tactile(click, pal.accent, 12, ui) {
-                            open_folder_in_explorer(dest_path);
-                        }
-                    }
-                    ui.add_space(6.0);
-                }
-                if self.activities.len() > 30 {
-                    let lbl = if self.show_all_activity {
-                        "Show recent 30 runs".to_string()
-                    } else {
-                        format!("Show all {} runs", self.activities.len())
-                    };
-                    if hardware_button(ui, &lbl, pal, 28.0) {
-                        self.show_all_activity = !self.show_all_activity;
-                    }
-                }
-            }
-        });
         if export_csv_now {
             if let Some(save_path) = rfd::FileDialog::new()
                 .set_title("Export JustMoveIt Activity History")
@@ -3083,44 +3391,79 @@ impl JustMoveItApp {
     }
 
     fn render_settings(&mut self, ui: &mut Ui, pal: &Palette) {
-        // 1. Archive & Folder Layout
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            card_header(ui, pal, Some(pal.accent), "Archive & Folder Layout", None);
-            ui.add_space(10.0);
-
-            let mut changed = false;
-            for layout in [
-                FolderLayout::ArchiveTimeline,
-                FolderLayout::YearMonth,
-                FolderLayout::ByType,
-                FolderLayout::OriginalFolders,
-            ] {
-                let sel = self.config.folder_layout == layout;
-                if ui
-                    .radio(
-                        sel,
-                        RichText::new(layout.short_label())
-                            .size(13.0)
+        centered_column(ui, 760.0, |ui| {
+            // Page header
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Settings")
+                            .size(22.0)
+                            .strong()
                             .color(pal.ink),
-                    )
-                    .clicked()
-                    && !sel
-                {
-                    self.config.folder_layout = layout;
-                    changed = true;
-                }
-            }
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Archive structure, transfer behavior, and local sync memory.")
+                            .size(13.0)
+                            .color(pal.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("JustMoveIt v{}", install::APP_VERSION))
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.dim),
+                    );
+                });
+            });
 
-            if self.config.folder_layout == FolderLayout::ArchiveTimeline {
+            ui.add_space(16.0);
+
+            // 1. Archive & Folder Layout
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Archive layout")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.ink),
+                );
                 ui.add_space(10.0);
-                inset_panel(pal).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+
+                let mut changed = false;
+                for layout in [
+                    FolderLayout::ArchiveTimeline,
+                    FolderLayout::YearMonth,
+                    FolderLayout::ByType,
+                    FolderLayout::OriginalFolders,
+                ] {
+                    let sel = self.config.folder_layout == layout;
+                    if ui
+                        .radio(
+                            sel,
+                            RichText::new(layout.short_label())
+                                .size(13.0)
+                                .color(pal.ink),
+                        )
+                        .clicked()
+                        && !sel
+                    {
+                        self.config.folder_layout = layout;
+                        changed = true;
+                    }
+                    ui.add_space(3.0);
+                }
+
+                if self.config.folder_layout == FolderLayout::ArchiveTimeline {
+                    ui.add_space(8.0);
+                    hairline_divider(ui, pal);
+                    ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("Numbering start year (01_January):")
                                 .size(12.5)
-                                .color(pal.ink),
+                                .color(pal.muted),
                         );
                         if ui
                             .add(
@@ -3131,10 +3474,10 @@ impl JustMoveItApp {
                         {
                             changed = true;
                         }
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         let now_year = Local::now().year();
-                        let label = format!("Pre-create Months up to Dec {now_year}");
-                        if hardware_button(ui, &label, pal, 30.0) {
+                        let label = format!("Pre-create months up to Dec {now_year}");
+                        if secondary_button(ui, &label, pal, 28.0) {
                             match precreate_month_folders(
                                 &self.config.destination_dir,
                                 self.config.archive_start_year,
@@ -3168,200 +3511,220 @@ impl JustMoveItApp {
                         ui.add_space(6.0);
                         ui.label(RichText::new(msg).size(12.0).color(pal.danger));
                     }
-                });
-            }
+                }
 
-            if changed {
-                self.save_config();
-                self.recompute_plan();
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // 2. Media & Transfer Preferences
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            card_header(ui, pal, None, "Safety & Transfer Preferences", None);
-            ui.add_space(10.0);
-
-            let mut changed = false;
-            if ui
-                .checkbox(
-                    &mut self.config.include_sidecars,
-                    RichText::new("Include iPhone edit sidecars (.AAE / .XMP) paired with photos")
-                        .size(13.0)
-                        .color(pal.ink),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.config.keep_awake,
-                    RichText::new("Keep Windows awake during long USB transfers")
-                        .size(13.0)
-                        .color(pal.ink),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-            if ui
-                .checkbox(
-                    &mut self.config.sound_on_complete,
-                    RichText::new("Play subtle chime when transfer finishes")
-                        .size(13.0)
-                        .color(pal.ink),
-                )
-                .changed()
-            {
-                changed = true;
-            }
-
-            if changed {
-                self.save_config();
-                self.recompute_plan();
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // 3. Maintenance & Windows Integration
-        oled_card(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let redundant = self
-                .manifest_raw_lines
-                .saturating_sub(self.total_synced_items);
-            let health_badge = if redundant > 0 || self.manifest_corrupt_lines > 0 {
-                (format!("{redundant} REDUNDANT"), pal.orange)
-            } else {
-                ("HEALTHY".to_string(), pal.accent)
-            };
-            card_header(
-                ui,
-                pal,
-                Some(health_badge.1),
-                "Sync Memory & Windows App",
-                Some((&health_badge.0, health_badge.1)),
-            );
-            ui.add_space(6.0);
-
-            ui.columns(3, |cols| {
-                telemetry_tile(
-                    &mut cols[0],
-                    "Tracked Items",
-                    &format_count(self.total_synced_items),
-                    Some("Deduplicated fingerprints"),
-                    Some(pal.ink),
-                    pal,
-                );
-                let disk_sub = if redundant > 0 {
-                    format!("{} lines ({} compactable)", self.manifest_raw_lines, redundant)
-                } else {
-                    format!("{} lines · compact", self.manifest_raw_lines)
-                };
-                telemetry_tile(
-                    &mut cols[1],
-                    "Manifest Size",
-                    &format_bytes(self.manifest_bytes),
-                    Some(&disk_sub),
-                    Some(if redundant > 0 { pal.orange } else { pal.accent }),
-                    pal,
-                );
-                telemetry_tile(
-                    &mut cols[2],
-                    "Activity Runs",
-                    &format_count(self.activities.len()),
-                    Some("Exportable on Activity tab"),
-                    Some(pal.ink),
-                    pal,
-                );
+                if changed {
+                    self.save_config();
+                    self.recompute_plan();
+                }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(14.0);
 
-            ui.horizontal_wrapped(|ui| {
-                if hardware_button(ui, "Compact Sync Memory", pal, 32.0) {
-                    let _ = self.worker.tx.send(WorkerCommand::CompactManifest);
-                }
+            // 2. Transfer preferences
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Transfer preferences")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.ink),
+                );
+                ui.add_space(10.0);
 
-                if hardware_button(ui, "Open App Data", pal, 32.0) {
-                    if std::fs::create_dir_all(&self.data_dir).is_ok() {
-                        open_folder_in_explorer(&self.data_dir);
-                    } else {
-                        self.notify(ui.ctx(), "Cannot open app data folder", true);
-                    }
-                }
-
-                if hardware_button(ui, "Repair Start Menu Shortcut", pal, 32.0) {
-                    match install::install_current_exe() {
-                        Ok(_) => {
-                            self.install_status_msg = None;
-                            self.notify(ui.ctx(), "Start Menu shortcut repaired", false);
-                        }
-                        Err(e) => self.install_status_msg = Some(format!("Error: {e}")),
-                    }
-                }
-
-                if !self.confirm_reset {
-                    if hardware_button(ui, "Reset Backup Memory", pal, 32.0) {
-                        self.confirm_reset = true;
-                    }
-                } else {
-                    let btn = Button::new(
-                        RichText::new("Confirm Reset (Re-scan All)")
-                            .size(12.5)
-                            .strong()
-                            .color(Color32::WHITE),
+                let mut changed = false;
+                if ui
+                    .checkbox(
+                        &mut self.config.include_sidecars,
+                        RichText::new("Include iPhone edit sidecars (.AAE / .XMP) paired with photos")
+                            .size(13.0)
+                            .color(pal.ink),
                     )
-                    .fill(pal.danger)
-                    .corner_radius(CornerRadius::same(10))
-                    .min_size(Vec2::new(0.0, 32.0));
-                    if ui.add(btn).clicked() {
-                        self.confirm_reset = false;
-                        let _ = self.worker.tx.send(WorkerCommand::ResetManifest {
-                            config: self.config.clone(),
-                        });
-                    }
-                    if hardware_button(ui, "Cancel", pal, 32.0) {
-                        self.confirm_reset = false;
-                    }
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.config.keep_awake,
+                        RichText::new("Keep Windows awake during long USB transfers")
+                            .size(13.0)
+                            .color(pal.ink),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.config.sound_on_complete,
+                        RichText::new("Play subtle chime when transfer finishes")
+                            .size(13.0)
+                            .color(pal.ink),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if changed {
+                    self.save_config();
+                    self.recompute_plan();
                 }
             });
 
-            if let Some(msg) = &self.install_status_msg {
-                ui.add_space(8.0);
-                ui.label(RichText::new(msg).size(12.0).color(pal.danger));
-            }
+            ui.add_space(14.0);
+
+            // 3. Sync memory & Windows integration
+            surface_panel(pal).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let redundant = self
+                    .manifest_raw_lines
+                    .saturating_sub(self.total_synced_items);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Sync memory & app")
+                            .size(15.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                    if redundant > 0 || self.manifest_corrupt_lines > 0 {
+                        pill_tag(ui, &format!("{redundant} redundant"), pal.caution, pal);
+                    } else {
+                        pill_tag(ui, "Healthy", pal.accent, pal);
+                    }
+                });
+                ui.add_space(12.0);
+
+                ui.columns(3, |cols| {
+                    stat_column(
+                        &mut cols[0],
+                        "Tracked items",
+                        &format_count(self.total_synced_items),
+                        Some("Unique fingerprints"),
+                        Some(pal.ink),
+                        pal,
+                    );
+                    let disk_sub = if redundant > 0 {
+                        format!("{} lines ({} compactable)", self.manifest_raw_lines, redundant)
+                    } else {
+                        format!("{} lines · compact", self.manifest_raw_lines)
+                    };
+                    stat_column(
+                        &mut cols[1],
+                        "Manifest size",
+                        &format_bytes(self.manifest_bytes),
+                        Some(&disk_sub),
+                        Some(if redundant > 0 { pal.caution } else { pal.ink }),
+                        pal,
+                    );
+                    stat_column(
+                        &mut cols[2],
+                        "Activity runs",
+                        &format_count(self.activities.len()),
+                        Some("Exportable as CSV"),
+                        Some(pal.ink),
+                        pal,
+                    );
+                });
+
+                ui.add_space(12.0);
+                hairline_divider(ui, pal);
+                ui.add_space(12.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if secondary_button(ui, "Compact Sync Memory", pal, 30.0) {
+                        let _ = self.worker.tx.send(WorkerCommand::CompactManifest);
+                    }
+
+                    if secondary_button(ui, "Open App Data", pal, 30.0) {
+                        if std::fs::create_dir_all(&self.data_dir).is_ok() {
+                            open_folder_in_explorer(&self.data_dir);
+                        } else {
+                            self.notify(ui.ctx(), "Cannot open app data folder", true);
+                        }
+                    }
+
+                    if secondary_button(ui, "Repair Start Menu Shortcut", pal, 30.0) {
+                        match install::install_current_exe() {
+                            Ok(_) => {
+                                self.install_status_msg = None;
+                                self.notify(ui.ctx(), "Start Menu shortcut repaired", false);
+                            }
+                            Err(e) => self.install_status_msg = Some(format!("Error: {e}")),
+                        }
+                    }
+
+                    if !self.confirm_reset {
+                        if secondary_button(ui, "Reset Backup Memory", pal, 30.0) {
+                            self.confirm_reset = true;
+                        }
+                    } else {
+                        let btn = Button::new(
+                            RichText::new("Confirm Reset")
+                                .size(12.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.danger)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(0.0, 30.0));
+                        if ui.add(btn).clicked() {
+                            self.confirm_reset = false;
+                            let _ = self.worker.tx.send(WorkerCommand::ResetManifest {
+                                config: self.config.clone(),
+                            });
+                        }
+                        if secondary_button(ui, "Cancel", pal, 30.0) {
+                            self.confirm_reset = false;
+                        }
+                    }
+                });
+
+                if let Some(msg) = &self.install_status_msg {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(msg).size(12.0).color(pal.danger));
+                }
+            });
         });
     }
 
-    fn render_progress_card(&self, ui: &mut Ui, p: &TransferProgress, pal: &Palette, is_pc: bool) {
-        oled_card(pal).show(ui, |ui| {
+    fn render_progress_panel(&self, ui: &mut Ui, p: &TransferProgress, pal: &Palette, is_pc: bool) {
+        surface_panel(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let accent = if p.stage.starts_with("Freeing") || p.stage == "Moving" {
-                pal.orange
-            } else {
-                pal.accent
-            };
 
-            card_header(
-                ui,
-                pal,
-                Some(accent),
-                &format!("Live Transfer · {}", p.stage),
-                Some((&format!("{} / {}", p.current_index, p.total_items), accent)),
-            );
-            ui.add_space(4.0);
             let move_pipeline = if is_pc {
                 p.stage == "Moving"
             } else {
                 self.config.mode == TransferMode::MoveAndFreeSpace
             };
+
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} · {} / {}", p.stage, p.current_index, p.total_items))
+                            .size(18.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Stop Safely", pal, 32.0) {
+                        if is_pc {
+                            self.pc_cancel.store(true, Ordering::Relaxed);
+                        } else {
+                            self.worker.cancel_flag.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
             paint_stage_pipeline(ui, &p.stage, move_pipeline, pal);
-            ui.add_space(8.0);
+            ui.add_space(14.0);
 
             let frac = if p.total_bytes > 0 {
                 (p.bytes_done as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
@@ -3379,99 +3742,80 @@ impl JustMoveItApp {
                 "calculating...".to_string()
             };
 
-            // Giant percentage + speed readout + Stop button
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{:.0}%", frac * 100.0))
                         .monospace()
-                        .size(38.0)
+                        .size(36.0)
                         .strong()
                         .color(pal.ink),
                 );
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        solid_pill_tag(ui, &format!("{speed_mbs:.1} MB/s"), accent, pal.accent_ink);
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(&eta).size(13.0).color(pal.muted));
+                        ui.label(
+                            RichText::new(format!("{speed_mbs:.1} MB/s"))
+                                .monospace()
+                                .size(13.5)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        ui.label(RichText::new(format!("·  {eta}")).size(13.0).color(pal.muted));
                     });
-                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(format!(
                             "{} / {}",
                             format_bytes(p.bytes_done),
                             format_bytes(p.total_bytes)
                         ))
+                        .monospace()
                         .size(12.0)
-                        .color(pal.muted),
+                        .color(pal.dim),
                     );
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    let stop_btn = Button::new(
-                        RichText::new("Stop Safely")
-                            .size(12.5)
-                            .strong()
-                            .color(pal.accent_ink),
-                    )
-                    .fill(pal.orange)
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(10))
-                    .min_size(Vec2::new(98.0, 34.0));
-                    if tactile(ui.add(stop_btn), pal.ink, 10, ui) {
-                        if is_pc {
-                            self.pc_cancel.store(true, Ordering::Relaxed);
-                        } else {
-                            self.worker.cancel_flag.store(true, Ordering::Relaxed);
-                        }
-                    }
                 });
             });
 
-            ui.add_space(10.0);
-
-            // Signature Tall Neon Ruler-Ticked Progress Bar
+            ui.add_space(12.0);
             let speed = if is_pc {
                 &self.pc_speed
             } else {
                 &self.usb_speed
             };
             speed.paint(ui, pal);
-            ui.add_space(4.0);
-            paint_instrument_bar(
+            ui.add_space(10.0);
+            paint_progress_bar(
                 ui,
                 Some(frac),
-                36.0,
-                accent,
+                pal.accent,
                 pal,
                 Some(&p.current_file),
                 Some(&format!("{:.0}%", frac * 100.0)),
             );
 
             ui.add_space(10.0);
+            hairline_divider(ui, pal);
+            ui.add_space(8.0);
 
-            // Current folder + verified / freed strip
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if p.freed_bytes > 0 {
                         pill_tag(
                             ui,
-                            &format!("{} FREED", format_bytes(p.freed_bytes)),
-                            pal.orange,
+                            &format!("{} freed", format_bytes(p.freed_bytes)),
+                            pal.caution,
                             pal,
                         );
-                        ui.add_space(6.0);
                     }
                     pill_tag(
                         ui,
-                        &format!("{} VERIFIED", p.verified_count),
+                        &format!("{} verified", p.verified_count),
                         pal.accent,
                         pal,
                     );
                     if !p.current_folder.is_empty() {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.label(RichText::new("INTO").size(10.0).strong().color(pal.dim));
+                            ui.label(RichText::new("Into").size(11.5).color(pal.dim));
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&p.current_folder)
@@ -3489,58 +3833,34 @@ impl JustMoveItApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mode_tile(
-    ui: &mut Ui,
-    title: &str,
-    desc: &str,
-    tag: &str,
-    selected: bool,
-    accent: Color32,
-    pal: &Palette,
-    enabled: bool,
-) -> bool {
+fn segmented_option(ui: &mut Ui, label: &str, selected: bool, pal: &Palette) -> bool {
     let fill = if selected {
-        pal.card
-            .lerp_to_gamma(accent, if pal.dark { 0.09 } else { 0.05 })
+        pal.surface
     } else {
-        pal.card_alt
+        Color32::TRANSPARENT
     };
     let stroke = if selected {
-        Stroke::new(1.5_f32, accent)
+        Stroke::new(1.0_f32, pal.border_hi)
     } else {
-        Stroke::new(1.0_f32, pal.border)
+        Stroke::NONE
     };
-
-    let resp = Frame::new()
+    let text_col = if selected { pal.ink } else { pal.muted };
+    let btn = Button::new(RichText::new(label).size(13.0).strong().color(text_col))
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::symmetric(12, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                paint_led_dot(
-                    ui,
-                    if selected { accent } else { pal.dim },
-                    selected && pal.dark,
-                );
-                ui.add_space(4.0);
-                ui.label(RichText::new(title).size(14.0).strong().color(pal.ink));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    pill_tag(ui, tag, if selected { accent } else { pal.dim }, pal);
-                });
-            });
-            ui.add_space(1.0);
-            ui.label(RichText::new(desc).size(11.5).color(pal.muted));
-        })
-        .response;
+        .corner_radius(CornerRadius::same(7));
+    let resp = ui.add_sized([ui.available_width(), 32.0], btn);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
 
-    if !enabled {
-        return false;
-    }
-    let click = ui.interact(resp.rect, ui.id().with(title), Sense::click());
-    tactile(click, accent, 14, ui) && !selected
+fn legend_dot(ui: &mut Ui, color: Color32, label: &str, pal: &Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 3.4, color);
+        ui.label(RichText::new(label).size(12.0).color(pal.muted));
+    });
 }
 
 fn render_folder_plan_rows(
@@ -3553,33 +3873,22 @@ fn render_folder_plan_rows(
     if folders.len() <= PAGE {
         preview.query.clear();
         preview.expanded = false;
-    }
-    if folders.len() > 1 {
+    } else {
         ui.horizontal(|ui| {
-            if folders.len() > PAGE {
-                let response = ui.add(
-                    TextEdit::singleline(&mut preview.query)
-                        .hint_text("Search folders by month, year or name")
-                        .desired_width(260.0),
-                );
-                if response.changed() {
-                    preview.expanded = false;
-                }
-                if !preview.query.is_empty() && hardware_button(ui, "Clear", pal, 25.0) {
-                    preview.query.clear();
-                    preview.expanded = false;
-                }
+            let response = ui.add(
+                TextEdit::singleline(&mut preview.query)
+                    .hint_text("Filter folders...")
+                    .desired_width(240.0),
+            );
+            if response.changed() {
+                preview.expanded = false;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if filter_chip(ui, "Largest First", preview.sort_by_size, pal) {
-                    preview.sort_by_size = true;
-                }
-                if filter_chip(ui, "Chronological", !preview.sort_by_size, pal) {
-                    preview.sort_by_size = false;
-                }
-            });
+            if !preview.query.is_empty() && secondary_button(ui, "Clear", pal, 24.0) {
+                preview.query.clear();
+                preview.expanded = false;
+            }
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 
     let mut ordered: Vec<&FolderPlanEntry> = folders.iter().collect();
@@ -3600,6 +3909,8 @@ fn render_folder_plan_rows(
         .max(1);
     let query = preview.query.trim().to_lowercase();
     let mut count = 0;
+    let mut rendered = 0usize;
+
     for entry in ordered {
         if !query.is_empty() && !entry.relative_dir.to_lowercase().contains(&query) {
             continue;
@@ -3612,13 +3923,18 @@ fn render_folder_plan_rows(
             }
             continue;
         }
+        if rendered > 0 {
+            hairline_divider(ui, pal);
+        }
+        rendered += 1;
+
         let is_inspected = preview.inspected.contains(&entry.relative_dir);
         let has_samples = !entry.sample_files.is_empty();
         let mut toggle_inspect = false;
         let mut open_existing = false;
 
-        let row = inset_panel(pal).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        let row = ui.vertical(|ui| {
+            ui.add_space(5.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -3628,65 +3944,34 @@ fn render_folder_plan_rows(
                             .strong()
                             .color(pal.ink),
                     );
-                    let mut mix = Vec::new();
-                    if entry.photo_count > 0 {
-                        mix.push(format!("{}P", entry.photo_count));
-                    }
-                    if entry.video_count > 0 {
-                        mix.push(format!("{}V", entry.video_count));
-                    }
-                    if entry.file_count > 0 {
-                        mix.push(format!("{}F", entry.file_count));
-                    }
-                    let count_str = if mix.len() > 1 {
-                        format!(
-                            "{} {} ({})",
-                            entry.item_count,
-                            pluralize(entry.item_count, "item", "items"),
-                            mix.join(" · ")
-                        )
-                    } else {
-                        format!(
-                            "{} {}",
-                            entry.item_count,
-                            pluralize(entry.item_count, "item", "items")
-                        )
-                    };
+                    let count_str = format!(
+                        "{} {}",
+                        entry.item_count,
+                        pluralize(entry.item_count, "item", "items")
+                    );
                     ui.label(RichText::new(count_str).size(11.5).color(pal.muted));
                     if entry.will_create {
-                        solid_pill_tag(ui, "+ NEW", pal.accent, pal.accent_ink);
-                    } else {
-                        let open_btn = ui
-                            .add(
-                                Button::new(
-                                    RichText::new("Open ↗").size(11.5).strong().color(pal.accent),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text(entry.full_path.display().to_string());
-                        if open_btn
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            open_existing = true;
-                        }
+                        pill_tag(ui, "New", pal.accent, pal);
+                    } else if ghost_button(ui, "Open", pal.accent, pal, 22.0) {
+                        open_existing = true;
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         if has_samples {
-                            let chevron = if is_inspected { "▾" } else { "▸" };
-                            let chev_btn = ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(chevron)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(if is_inspected { pal.accent } else { pal.dim }),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Inspect top files landing in this folder");
-                            if chev_btn
+                            let (cr, cresp) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                            paint_icon_in(
+                                ui.painter(),
+                                cr,
+                                if is_inspected {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                if is_inspected { pal.accent } else { pal.dim },
+                            );
+                            if cresp
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Inspect files")
                                 .clicked()
                             {
                                 toggle_inspect = true;
@@ -3705,19 +3990,28 @@ fn render_folder_plan_rows(
                 });
             });
 
-            // Expandable file inspector showing the top largest files landing in this month folder
+            // Subtle proportional byte bar under folder row
+            ui.add_space(3.0);
+            let bar_w = ui.available_width().max(1.0);
+            let (br, _) = ui.allocate_exact_size(Vec2::new(bar_w, 2.5), Sense::hover());
+            let bar_frac = (entry.total_bytes as f32 / max_bytes as f32).clamp(0.03, 1.0);
+            ui.painter().rect_filled(br, CornerRadius::same(1), pal.well);
+            let bar_col = if entry.video_count > entry.photo_count {
+                pal.caution
+            } else {
+                pal.accent
+            };
+            ui.painter().rect_filled(
+                Rect::from_min_size(br.min, Vec2::new(br.width() * bar_frac, br.height())),
+                CornerRadius::same(1),
+                bar_col.gamma_multiply(0.75),
+            );
+
             if is_inspected && has_samples {
                 ui.add_space(5.0);
-                let line_y = ui.cursor().min.y;
-                ui.painter().hline(
-                    ui.cursor().min.x..=(ui.cursor().min.x + ui.available_width()),
-                    line_y,
-                    Stroke::new(1.0_f32, pal.border),
-                );
-                ui.add_space(4.0);
                 for (fname, fsize) in &entry.sample_files {
                     ui.horizontal(|ui| {
-                        ui.add_space(16.0);
+                        ui.add_space(18.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format_bytes(*fsize))
@@ -3738,7 +4032,7 @@ fn render_folder_plan_rows(
                 }
                 if entry.item_count > entry.sample_files.len() {
                     ui.horizontal(|ui| {
-                        ui.add_space(16.0);
+                        ui.add_space(18.0);
                         ui.label(
                             RichText::new(format!(
                                 "+ {} more {}",
@@ -3755,23 +4049,9 @@ fn render_folder_plan_rows(
                     });
                 }
             }
+            ui.add_space(5.0);
         });
-
-        // Subtle proportional neon storage indicator along the bottom edge of each folder card
-        let bar_frac = (entry.total_bytes as f32 / max_bytes as f32).clamp(0.04, 1.0);
-        let r = row.response.rect;
-        let bx0 = r.min.x + 10.0;
-        let bx1 = bx0 + (r.width() - 20.0) * bar_frac;
-        let by = r.max.y - 1.5;
-        let bar_col = if entry.video_count > entry.photo_count {
-            pal.orange
-        } else {
-            pal.accent
-        };
-        ui.painter().line_segment(
-            [Pos2::new(bx0, by), Pos2::new(bx1, by)],
-            Stroke::new(2.0_f32, bar_col.gamma_multiply(0.7)),
-        );
+        let _ = row;
 
         if toggle_inspect {
             if is_inspected {
@@ -3783,17 +4063,18 @@ fn render_folder_plan_rows(
         if open_existing {
             open_folder_in_explorer(&entry.full_path);
         }
-        ui.add_space(3.0);
     }
+
     if count == 0 {
-        ui.label(RichText::new("No matching folders").color(pal.muted));
+        ui.label(RichText::new("No matching folders").size(12.5).color(pal.muted));
     } else if count > PAGE {
+        ui.add_space(6.0);
         let label = if preview.expanded {
             "Show fewer folders".into()
         } else {
             format!("Show all {count} folders")
         };
-        if hardware_button(ui, &label, pal, 28.0) {
+        if secondary_button(ui, &label, pal, 28.0) {
             preview.expanded = !preview.expanded;
         }
     }
@@ -3810,120 +4091,113 @@ fn render_summary_banner(
 ) -> (bool, bool) {
     let has_issues = summary.failed_count > 0 || summary.delete_failed_count > 0;
     let accent = if summary.cancelled || has_issues {
-        pal.orange
+        pal.caution
     } else {
         pal.accent
     };
     let mut dismissed = false;
     let mut copied_receipt = false;
 
-    oled_card(pal).show(ui, |ui| {
+    surface_panel(pal).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let title = if summary.cancelled {
-            "Transfer Stopped Safely"
+            "Transfer stopped safely"
         } else if has_issues {
-            "Completed With Warnings"
+            "Completed with warnings"
         } else {
-            "Verified Transfer Receipt"
+            "Transfer complete & verified"
         };
 
-        let badge = if summary.elapsed_secs > 0.0 || summary.peak_bytes_per_sec > 0.0 {
-            let mut parts = Vec::new();
-            if summary.elapsed_secs > 0.0 {
-                parts.push(format_duration(summary.elapsed_secs));
-            }
-            if summary.peak_bytes_per_sec >= 1024.0 * 1024.0 {
-                parts.push(format!(
-                    "PEAK {:.1} MB/s",
-                    summary.peak_bytes_per_sec / (1024.0 * 1024.0)
-                ));
-            }
-            Some(parts.join(" · "))
-        } else {
-            None
-        };
+        ui.horizontal(|ui| {
+            paint_icon(ui, Icon::Check, 16.0, accent);
+            ui.label(RichText::new(title).size(15.0).strong().color(pal.ink));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if summary.elapsed_secs > 0.0 || summary.peak_bytes_per_sec > 0.0 {
+                    let mut parts = Vec::new();
+                    if summary.elapsed_secs > 0.0 {
+                        parts.push(format_duration(summary.elapsed_secs));
+                    }
+                    if summary.peak_bytes_per_sec >= 1024.0 * 1024.0 {
+                        parts.push(format!(
+                            "Peak {:.1} MB/s",
+                            summary.peak_bytes_per_sec / (1024.0 * 1024.0)
+                        ));
+                    }
+                    ui.label(
+                        RichText::new(parts.join(" · "))
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                }
+            });
+        });
 
-        card_header(
-            ui,
-            pal,
-            Some(accent),
-            title,
-            badge.as_deref().map(|b| (b, accent)),
-        );
-        ui.add_space(6.0);
-
-        // 3 Hardware Telemetry Receipt Tiles
+        ui.add_space(10.0);
         ui.columns(3, |cols| {
             let copied_sub = if summary.skipped_count > 0 {
                 format!(
-                    "{} · {} matched existing",
+                    "{} · {} matched",
                     format_bytes(summary.bytes_copied),
                     summary.skipped_count
                 )
             } else {
                 format_bytes(summary.bytes_copied)
             };
-            telemetry_tile(
+            stat_column(
                 &mut cols[0],
                 if summary.mode == TransferMode::MoveAndFreeSpace {
-                    "Moved & Sorted"
+                    "Moved"
                 } else {
-                    "Copied & Sorted"
+                    "Copied"
                 },
                 &format_count(summary.copied_count),
                 Some(&copied_sub),
                 Some(pal.ink),
                 pal,
             );
-            telemetry_tile(
+            stat_column(
                 &mut cols[1],
-                "SHA-256 Verified",
+                "SHA-256 verified",
                 &format_count(summary.verified_count),
-                Some("100% disk readback"),
+                Some("100% readback"),
                 Some(pal.accent),
                 pal,
             );
-            telemetry_tile(
+            stat_column(
                 &mut cols[2],
-                "Space Freed",
+                "Space freed",
                 &format_bytes(summary.bytes_freed),
                 Some(&format!(
                     "{} {} cleared",
                     format_count(summary.deleted_count),
                     pluralize(summary.deleted_count, "item", "items")
                 )),
-                Some(if summary.bytes_freed > 0 {
-                    pal.orange
-                } else {
-                    pal.muted
-                }),
+                Some(pal.ink),
                 pal,
             );
         });
 
         if !summary.created_folder_names.is_empty() {
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("NEW FOLDERS")
-                        .size(10.0)
-                        .strong()
-                        .color(pal.dim),
-                );
+                ui.label(RichText::new("New folders").size(11.5).color(pal.dim));
                 for name in summary.created_folder_names.iter().take(4) {
                     pill_tag(ui, name, pal.accent, pal);
                 }
                 if summary.created_folder_names.len() > 4 {
                     ui.label(
                         RichText::new(format!("+{} more", summary.created_folder_names.len() - 4))
-                            .size(11.0)
+                            .size(11.5)
                             .color(pal.muted),
                     );
                 }
             });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        hairline_divider(ui, pal);
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!("Saved to {}", summary.destination.display()))
@@ -3931,13 +4205,13 @@ fn render_summary_banner(
                     .color(pal.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if hardware_button(ui, "Dismiss", pal, 28.0) {
+                if secondary_button(ui, "Done", pal, 28.0) {
                     dismissed = true;
                 }
-                if hardware_button(ui, "Open Archive ↗", pal, 28.0) {
+                if secondary_button(ui, "Open Archive", pal, 28.0) {
                     open_folder_in_explorer(&summary.destination);
                 }
-                if hardware_button(ui, "Copy Receipt", pal, 28.0) {
+                if secondary_button(ui, "Copy Receipt", pal, 28.0) {
                     let mut receipt = format!(
                         "JustMoveIt v{} — {}\nCopied: {} ({})\nSHA-256 Verified: {}\nFreed: {} ({} items)\nDuration: {}\nDestination: {}",
                         install::APP_VERSION,
@@ -3973,7 +4247,7 @@ fn render_summary_banner(
                 ui.label(
                     RichText::new(format!("• {issue}"))
                         .size(11.5)
-                        .color(pal.orange),
+                        .color(pal.caution),
                 );
             }
             if summary.issues.len() > 5 {
@@ -3983,7 +4257,7 @@ fn render_summary_banner(
                 } else {
                     format!("Show all {} warnings", summary.issues.len())
                 };
-                if hardware_button(ui, &toggle_lbl, pal, 24.0) {
+                if secondary_button(ui, &toggle_lbl, pal, 24.0) {
                     *expand_issues = !*expand_issues;
                 }
             }
@@ -4001,7 +4275,9 @@ fn csv_escape(s: &str) -> String {
 }
 
 fn export_activities_csv(path: &Path, activities: &[ActivityRecord]) -> Result<(), String> {
-    let mut out = String::from("timestamp,source,action,items,bytes_moved,bytes_freed,warnings,destination\n");
+    let mut out = String::from(
+        "timestamp,source,action,items,bytes_moved,bytes_freed,warnings,destination\n",
+    );
     for rec in activities {
         out.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",
@@ -4062,21 +4338,21 @@ fn apply_visuals(ctx: &egui::Context, dark: bool) {
     };
     visuals.panel_fill = pal.canvas;
     visuals.text_cursor.blink = false;
-    visuals.window_fill = pal.card;
+    visuals.window_fill = pal.surface;
     visuals.extreme_bg_color = pal.well;
-    visuals.widgets.noninteractive.bg_fill = pal.card;
+    visuals.widgets.noninteractive.bg_fill = pal.surface;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.ink);
     visuals.widgets.inactive.bg_fill = pal.well;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border_hi);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.ink);
-    visuals.widgets.hovered.bg_fill = pal.well;
+    visuals.widgets.hovered.bg_fill = pal.surface_hover;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.border_hi);
     visuals.widgets.active.bg_fill = pal.accent_soft;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.selection.bg_fill = pal.accent;
     visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent_ink);
     ctx.set_visuals(visuals);
-    ctx.style_mut(|style| style.spacing.button_padding.x = 8.0);
+    ctx.style_mut(|style| style.spacing.button_padding.x = 9.0);
 }
 
 fn load_windows_fonts(ctx: &egui::Context) {
@@ -4156,32 +4432,50 @@ mod tests {
         }
     }
 
-    fn frame(
+    fn frame_size(
         app: &mut JustMoveItApp,
         ctx: &egui::Context,
         mut input: RawInput,
+        size: Vec2,
     ) -> egui::FullOutput {
-        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 720.0)));
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
         ctx.run(input, |ctx| {
             app.update(ctx, &mut eframe::Frame::_new_kittest())
         })
     }
 
+    fn frame(
+        app: &mut JustMoveItApp,
+        ctx: &egui::Context,
+        input: RawInput,
+    ) -> egui::FullOutput {
+        frame_size(app, ctx, input, Vec2::new(1060.0, 700.0))
+    }
+
     #[test]
-    fn usb_action_fits_at_launch_size_and_idle_frames_sleep() {
+    fn usb_action_fits_at_launch_size_and_wide_split_and_idle_frames_sleep() {
         let (_tmp, ctx, mut app) = mock_app();
-        for (dark, mode, filter, action) in [
+        for (dark, mode, filter, action, win_size) in [
             (
                 true,
                 TransferMode::MoveAndFreeSpace,
                 AgeFilter::All,
                 "Move & Sort",
+                Vec2::new(1060.0, 700.0),
             ),
             (
                 false,
                 TransferMode::BackupOnly,
                 AgeFilter::Custom,
                 "Backup & Sort",
+                Vec2::new(1060.0, 700.0),
+            ),
+            (
+                true,
+                TransferMode::MoveAndFreeSpace,
+                AgeFilter::All,
+                "Move & Sort",
+                Vec2::new(1600.0, 920.0),
             ),
         ] {
             app.config.mode = mode;
@@ -4195,10 +4489,10 @@ mod tests {
             assert!(!app.can_transfer());
             wait_for_scan(&mut app, &ctx);
             assert!(app.can_transfer());
-            for _ in 0..30 {
-                frame(&mut app, &ctx, RawInput::default());
+            for _ in 0..10 {
+                frame_size(&mut app, &ctx, RawInput::default(), win_size);
             }
-            let output = frame(&mut app, &ctx, RawInput::default());
+            let output = frame_size(&mut app, &ctx, RawInput::default(), win_size);
             assert_eq!(
                 output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
                 Duration::MAX
@@ -4208,18 +4502,21 @@ mod tests {
                 if let egui::Shape::Text(t) = shape.shape {
                     let bounds = t.galley.rect.translate(t.pos.to_vec2());
                     let text = t.galley.text();
-                    assert!(bounds.right() <= 900.0, "{text} overflows at {bounds:?}");
+                    assert!(
+                        bounds.right() <= win_size.x + 1.0,
+                        "{text} overflows {:?} at {bounds:?}",
+                        win_size
+                    );
                     if text.starts_with(action) {
                         assert!(
-                            (bounds.center().x - 450.0).abs() < 8.0,
-                            "{text} off center at {bounds:?}"
+                            bounds.bottom() <= win_size.y - 16.0,
+                            "{text} too low at {bounds:?}"
                         );
-                        assert!(bounds.bottom() <= 690.0, "{text} too low at {bounds:?}");
                         found = true;
                     }
                 }
             }
-            assert!(found, "{action} must be visible");
+            assert!(found, "{action} must be visible at {:?}", win_size);
         }
     }
 
@@ -4267,7 +4564,7 @@ mod tests {
         assert!(!output
             .shapes
             .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "+ NEW")));
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "New")));
         render(&entries[..6]);
         assert!(preview.query.is_empty());
     }
@@ -4289,7 +4586,7 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| app.handle_input(ctx));
         };
-        for (tab, _, key) in TABS {
+        for (tab, _, _, key) in TABS {
             press(&mut app, key, Modifiers::CTRL);
             assert_eq!(app.tab, tab);
         }
@@ -4351,7 +4648,6 @@ mod tests {
         std::fs::write(vid.join("CLIP_1.MOV"), vec![0u8; 16384]).unwrap();
 
         app.select_tab(Tab::Activity);
-        // Kick off background archive snapshot scan & wait for completion
         frame(&mut app, &ctx, RawInput::default());
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while app.archive_scanning || app.archive_snap.is_none() {
@@ -4373,7 +4669,7 @@ mod tests {
             if let egui::Shape::Text(t) = &shape.shape {
                 let bounds = t.galley.rect.translate(t.pos.to_vec2());
                 assert!(
-                    bounds.right() <= 900.0,
+                    bounds.right() <= 1061.0,
                     "{} overflows Activity tab at {:?}",
                     t.galley.text(),
                     bounds
@@ -4382,7 +4678,7 @@ mod tests {
         }
         assert!(output.shapes.iter().any(|s| matches!(
             &s.shape,
-            egui::Shape::Text(t) if t.galley.text() == "ARCHIVE STORAGE SPECTRUM"
+            egui::Shape::Text(t) if t.galley.text() == "Archive Storage Spectrum"
         )));
     }
 

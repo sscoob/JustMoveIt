@@ -25,25 +25,25 @@ pub fn build_window_icon() -> IconData {
                 continue;
             }
 
-            let mut r = 7.0f32;
-            let mut g = 7.0f32;
-            let mut b = 9.0f32;
+            let mut r = 18.0f32;
+            let mut g = 19.0f32;
+            let mut b = 23.0f32;
 
             let in_phone_outer = (0.19..=0.45).contains(&fx) && (0.23..=0.77).contains(&fy);
             let in_phone_inner = (0.24..=0.40).contains(&fx) && (0.30..=0.69).contains(&fy);
             if in_phone_outer && !in_phone_inner {
-                r = 250.0;
-                g = 250.0;
-                b = 252.0;
+                r = 243.0;
+                g = 244.0;
+                b = 246.0;
             }
 
             let in_shaft = (0.49..=0.75).contains(&fx) && (0.45..=0.55).contains(&fy);
             let head_dy = (fy - 0.50).abs();
             let in_head = (0.63..=0.83).contains(&fx) && head_dy <= (0.83 - fx) * 0.95;
             if in_shaft || in_head {
-                r = 24.0;
-                g = 242.0;
-                b = 96.0;
+                r = 59.0;
+                g = 130.0;
+                b = 246.0;
             }
 
             let idx = ((y * size + x) * 4) as usize;

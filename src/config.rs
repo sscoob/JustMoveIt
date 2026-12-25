@@ -101,10 +101,10 @@ impl AppConfig {
         cfg
     }
 
-    /// Returns clamped persisted window dimensions (defaults to `900 x 720` when unset).
+    /// Returns clamped persisted window dimensions (defaults to `1060 x 700` when unset).
     pub fn initial_window_size(&self) -> [f32; 2] {
-        let w = self.window_width.unwrap_or(900.0).clamp(760.0, 2400.0);
-        let h = self.window_height.unwrap_or(720.0).clamp(580.0, 1600.0);
+        let w = self.window_width.unwrap_or(1060.0).clamp(780.0, 2400.0);
+        let h = self.window_height.unwrap_or(700.0).clamp(580.0, 1600.0);
         [w, h]
     }
 

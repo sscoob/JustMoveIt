@@ -4,20 +4,24 @@
 
 **Ultra-lightweight native Rust Windows 11 app for one-click iPhone photo, video, and file backup, chronological auto-sorting, and storage cleanup.**
 
-[![Release](https://img.shields.io/github/v/release/sscoob/JustMoveIt?style=flat-square&color=18F260&labelColor=0D0D10)](https://github.com/sscoob/JustMoveIt/releases/latest)
-[![Windows CI](https://img.shields.io/github/actions/workflow/status/sscoob/JustMoveIt/ci.yml?style=flat-square&label=Windows%20CI&labelColor=0D0D10)](https://github.com/sscoob/JustMoveIt/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-white?style=flat-square&labelColor=0D0D10)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-3.93%20MB%20single%20exe-orange?style=flat-square&labelColor=0D0D10)](#why-justmoveit)
+[![Release](https://img.shields.io/github/v/release/sscoob/JustMoveIt?style=flat-square&color=3B82F6&labelColor=0E0F12)](https://github.com/sscoob/JustMoveIt/releases/latest)
+[![Windows CI](https://img.shields.io/github/actions/workflow/status/sscoob/JustMoveIt/ci.yml?style=flat-square&label=Windows%20CI&labelColor=0E0F12)](https://github.com/sscoob/JustMoveIt/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-white?style=flat-square&labelColor=0E0F12)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-3.95%20MB%20single%20exe-3B82F6?style=flat-square&labelColor=0E0F12)](#why-justmoveit)
 
 **Zero iTunes · Zero Apple drivers · Zero iPhone app · Zero Electron/WebView2**
 
 <br/>
 
-<img src="docs/screenshots/usb-sync-oled.png" alt="JustMoveIt v1.10.0 OLED Hardware UI" width="820" />
+<img src="docs/screenshots/usb-sync-oled.png" alt="JustMoveIt v2.0.0 Swiss Monochrome Utility UI (Dark)" width="820" />
 
 <br/>
 
-<img src="docs/screenshots/archive-spectrum-oled.png" alt="JustMoveIt v1.10.0 Interactive Archive Storage Spectrum & Duplicate Audit" width="820" />
+<img src="docs/screenshots/usb-sync-wide.png" alt="JustMoveIt v2.0.0 Wide Two-Column Split Workbench" width="820" />
+
+<br/>
+
+<img src="docs/screenshots/archive-spectrum-oled.png" alt="JustMoveIt v2.0.0 Activity & Archive Storage Spectrum" width="820" />
 
 </div>
 
@@ -29,8 +33,8 @@ Grab the latest release from **[GitHub Releases](https://github.com/sscoob/JustM
 
 | Option | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.10.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
-| **Portable Single Exe** | `JustMoveIt.exe` (~3.9 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
+| **Windows Installer (Recommended)** | `JustMoveIt-Setup-2.0.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
+| **Portable Single Exe** | `JustMoveIt.exe` (~3.95 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
 
 ---
 
@@ -49,7 +53,8 @@ JustMoveIt talks directly to your plugged-in iPhone using native **Windows Porta
 - **Automatic Numbered Chronological Archive**: Splits `Photos\`, `Videos\`, and `Files\` into oldest-to-newest numbered month folders (`03_March, 2024` → `24_December, 2025` → `37_January, 2027`), automatically reuses existing tagged folders like `11_November, 2024 (DONE)`, pairs `.AAE`/`.XMP` edit sidecars with their matching media, and auto-creates future months.
 - **True Capture Date (EXIF + Apple QuickTime `creationdate` + MP4 `mvhd` + Filename Fallback)**: Reads embedded EXIF `DateTimeOriginal` (`.HEIC`, `.JPG`, `.PNG`, `.DNG`, `.WebP`, `.AVIF`), Apple's timezone-aware `com.apple.quicktime.creationdate`, ISO-BMFF `mvhd` creation atoms, and date-stamped filenames (`Screenshot 2025-12-24`, `IMG_20251224_143000.jpg`) directly on staged USB & Wi-Fi Drop files so media always lands in the exact right month.
 - **Verify-Before-Delete Safety**: Every file streams to a same-volume `.jmi-part` staging file, computes SHA-256, flushes with `sync_all()` in Move mode, atomically renames (collision-safe `_2`/`_3`), independently re-reads from SSD to verify size + SHA-256, logs to `%LOCALAPPDATA%\JustMoveIt\manifest.jsonl`, and **only then** deletes from iPhone (originals before `IMG_E*` edits and `.AAE` sidecars).
-- **Native Windows 11 Integration (`DWM` + `ITaskbarList3` + Single-Instance Guard)**: Seamless OLED pure-black (`#070709`) & Light pure-white (`#FFFFFF`) native Win11 titlebar sync, live Taskbar icon progress bar + live window-title progress (`% · MB/s · ETA`) during transfers, subtle unfocused taskbar flash on finish, and a data-dir-scoped Win32 single-instance guard that focuses the running window instead of causing WPD `ERROR_BUSY` device conflicts.
+- **Swiss Monochrome Utility UI (v2.0.0 Overhaul)**: Calm matte dark (`#0E0F12`) and warm alabaster light (`#F6F6F4`) surfaces with ONE refined Swiss Cobalt (`#3B82F6` / `#2563EB`) accent color, fixed left navigation rail with custom `1.5px` vector stroke icons + persistent iPhone/archive status footer, responsive bounded layout (centered Standby empty state + automatic two-column split workbench on wide/maximized monitors), and zero nested card clutter.
+- **Native Windows 11 Integration (`DWM` + `ITaskbarList3` + Single-Instance Guard)**: Seamless native Win11 titlebar sync (`#121317` dark / `#F6F6F4` light), live Taskbar icon progress bar + live window-title progress (`% · MB/s · ETA`) during transfers, subtle unfocused taskbar flash on finish, and a data-dir-scoped Win32 single-instance guard that focuses the running window instead of causing WPD `ERROR_BUSY` device conflicts.
 - **Interactive Archive Storage Spectrum, 2-Pass SHA-256 Duplicate Audit & CSV Export**: Live monthly OLED bar chart on the **Activity** tab stacked by exact byte share (Photos green / Videos orange / Files silver — hover to inspect, click to open month in Explorer), a fast 2-pass size + SHA-256 **Duplicate Audit** that preserves canonical originals (`[KEEP]`) and safely moves exact duplicates to the **Windows Recycle Bin** (`FOF_ALLOWUNDO`, 100% recoverable), plus one-click **Export CSV** for your full transfer audit log.
 - **Self-Compacting Sync Memory & Remembered Window Size**: Deduplicated manifest storage with automatic & one-click compaction + health telemetry in **Settings**, expandable transfer receipt warnings, and remembered window dimensions across restarts.
 - **Live Reclaim Projection, Calibrated Pre-Transfer ETA & Expandable Folder Inspector**: Ruler-ticked iPhone Storage gauge projects exact `Before → After FREE (+GB FREED)` space with a glowing hatched neon reclaim zone, paired with an inline Media Mix strip + calibrated pre-transfer USB ETA (`~Xm est.`), a **Recent Archives** quick-switcher dropdown, natural 100+ month sorting with a **`Chronological` / `Largest First`** preview toggle, proportional per-folder storage underlines, and expandable `▸` top-5 largest file inspection before transferring.

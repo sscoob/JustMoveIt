@@ -38,6 +38,7 @@ fn main() {
     let mut initial_pc_source: Option<PathBuf> = None;
     let mut initial_tab = Tab::UsbSync;
     let mut auto_start_wifi = false;
+    let mut override_window_size: Option<[f32; 2]> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -132,6 +133,18 @@ fn main() {
             "--start-wifi" => {
                 auto_start_wifi = true;
             }
+            "--window-size" => {
+                if let Some(val) = args.get(i + 1) {
+                    if let Some((w, h)) = val.split_once('x').or_else(|| val.split_once('X')) {
+                        if let (Ok(wf), Ok(hf)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>())
+                        {
+                            override_window_size =
+                                Some([wf.clamp(780.0, 2400.0), hf.clamp(580.0, 1600.0)]);
+                        }
+                    }
+                    i += 1;
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -145,12 +158,13 @@ fn main() {
         None => return,
     };
 
-    let initial_size = justmoveit::config::AppConfig::load(&data_dir).initial_window_size();
+    let initial_size = override_window_size
+        .unwrap_or_else(|| justmoveit::config::AppConfig::load(&data_dir).initial_window_size());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("JustMoveIt")
             .with_inner_size(initial_size)
-            .with_min_inner_size([760.0, 580.0])
+            .with_min_inner_size([780.0, 580.0])
             .with_icon(build_window_icon()),
         ..Default::default()
     };

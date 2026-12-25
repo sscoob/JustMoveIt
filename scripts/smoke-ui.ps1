@@ -167,10 +167,15 @@ function Capture-AppTab {
     param(
         [string]$TabName,
         [string]$OutFile,
-        [string[]]$ExtraArgs
+        [string[]]$ExtraArgs,
+        [bool]$UseMock = $true
     )
 
-    $argList = @("--data-dir", "`"$DataDir`"", "--mock-device", "`"$MockPhone`"", "--tab", $TabName) + $ExtraArgs
+    $argList = @("--data-dir", "`"$DataDir`"", "--tab", $TabName)
+    if ($UseMock) {
+        $argList += @("--mock-device", "`"$MockPhone`"")
+    }
+    $argList += $ExtraArgs
     $proc = Start-Process -FilePath $ExePath -ArgumentList $argList -PassThru
     try {
         $hwnd = [IntPtr]::Zero
@@ -222,11 +227,14 @@ function Capture-AppTab {
     }
 }
 
-Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "01-usb-sync.png") -ExtraArgs @()
-Capture-AppTab -TabName "wifi" -OutFile (Join-Path $OutDir "02-wifi-files.png") -ExtraArgs @("--start-wifi")
-Capture-AppTab -TabName "organize" -OutFile (Join-Path $OutDir "03-organize-pc.png") -ExtraArgs @("--pc-source", "`"$MessyPc`"")
-Capture-AppTab -TabName "activity" -OutFile (Join-Path $OutDir "04-activity.png") -ExtraArgs @()
-Capture-AppTab -TabName "settings" -OutFile (Join-Path $OutDir "05-settings.png") -ExtraArgs @()
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "00-usb-standby.png") -ExtraArgs @("--window-size", "1060x700") -UseMock:$false
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "01-usb-sync.png") -ExtraArgs @("--window-size", "1060x700")
+Capture-AppTab -TabName "wifi" -OutFile (Join-Path $OutDir "02-wifi-files.png") -ExtraArgs @("--start-wifi", "--window-size", "1060x700")
+Capture-AppTab -TabName "organize" -OutFile (Join-Path $OutDir "03-organize-pc.png") -ExtraArgs @("--pc-source", "`"$MessyPc`"", "--window-size", "1060x700")
+Capture-AppTab -TabName "activity" -OutFile (Join-Path $OutDir "04-activity.png") -ExtraArgs @("--window-size", "1060x700")
+Capture-AppTab -TabName "settings" -OutFile (Join-Path $OutDir "05-settings.png") -ExtraArgs @("--window-size", "1060x700")
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "08-usb-standby-wide.png") -ExtraArgs @("--window-size", "1600x920") -UseMock:$false
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "09-usb-sync-wide.png") -ExtraArgs @("--window-size", "1600x920")
 
 $CustomConfig = @{
     destination_dir = $ArchiveDir
@@ -253,7 +261,7 @@ $CustomConfig = @{
     ui_version = 2
 } | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $DataDir "config.json"), $CustomConfig, [System.Text.Encoding]::UTF8)
-Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "06-usb-custom-filter.png") -ExtraArgs @()
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "06-usb-custom-filter.png") -ExtraArgs @("--window-size", "1060x700")
 
 $LightConfig = @{
     destination_dir = $ArchiveDir
@@ -271,6 +279,6 @@ $LightConfig = @{
     ui_version = 2
 } | ConvertTo-Json
 [System.IO.File]::WriteAllText((Join-Path $DataDir "config.json"), $LightConfig, [System.Text.Encoding]::UTF8)
-Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "07-usb-sync-light.png") -ExtraArgs @()
+Capture-AppTab -TabName "usb" -OutFile (Join-Path $OutDir "07-usb-sync-light.png") -ExtraArgs @("--window-size", "1060x700")
 
 Write-Host "UI visual smoke complete."

@@ -25,7 +25,7 @@ fn main() {
         res.set("LegalCopyright", "JustMoveIt");
         res.set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.10.0.0" processorArchitecture="*" name="JustMoveIt.App" type="win32"/>
+  <assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="JustMoveIt.App" type="win32"/>
   <description>JustMoveIt - One-Click iPhone Sync and Backup</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -105,31 +105,31 @@ fn render_bmp_dib(size: u32) -> Vec<u8> {
                 continue;
             }
 
-            // Pure OLED black background (#070709)
-            let mut r = 7.0f32;
-            let mut g = 7.0f32;
-            let mut b = 9.0f32;
+            // Matte dark charcoal background (#121317)
+            let mut r = 18.0f32;
+            let mut g = 19.0f32;
+            let mut b = 23.0f32;
             let mut a = alpha_bg;
 
             // Minimal white phone frame on left (x: 0.20..0.44, y: 0.24..0.76)
             let in_phone_outer = (0.19..=0.45).contains(&fx) && (0.23..=0.77).contains(&fy);
             let in_phone_inner = (0.24..=0.40).contains(&fx) && (0.30..=0.69).contains(&fy);
             if in_phone_outer && !in_phone_inner {
-                r = 250.0;
-                g = 250.0;
-                b = 252.0;
+                r = 243.0;
+                g = 244.0;
+                b = 246.0;
                 a = alpha_bg;
             }
 
-            // Signature Neon Signal Green forward arrow (#18F260)
+            // Swiss Cobalt forward arrow (#3B82F6)
             let in_shaft = (0.49..=0.75).contains(&fx) && (0.45..=0.55).contains(&fy);
             let head_dx = fx - 0.63;
             let head_dy = (fy - 0.50).abs();
             let in_head = (0.63..=0.83).contains(&fx) && head_dy <= (0.83 - fx) * 0.95 && head_dx >= 0.0;
             if in_shaft || in_head {
-                r = 24.0;
-                g = 242.0;
-                b = 96.0;
+                r = 59.0;
+                g = 130.0;
+                b = 246.0;
                 a = alpha_bg;
             }
 
