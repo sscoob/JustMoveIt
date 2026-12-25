@@ -122,6 +122,9 @@ pub struct JustMoveItApp {
     total_synced_items: usize,
     total_copied_bytes: u64,
     total_freed_bytes: u64,
+    manifest_bytes: u64,
+    manifest_raw_lines: usize,
+    manifest_corrupt_lines: usize,
     activities: Vec<ActivityRecord>,
     wifi_server: Option<WifiDropServer>,
     wifi_received: Vec<ReceivedFile>,
@@ -143,10 +146,12 @@ pub struct JustMoveItApp {
     // Settings & Activity UI state
     confirm_reset: bool,
     show_all_activity: bool,
+    expand_summary_issues: bool,
     install_status_msg: Option<String>,
     precreate_status_msg: Option<String>,
     toast: Option<Toast>,
     scroll_to_top: bool,
+    resized_window: Option<(f32, f32)>,
     // Native Windows 11 DWM titlebar + Taskbar progress controller
     chrome: WindowsChrome,
     last_window_title: String,
@@ -207,6 +212,9 @@ impl JustMoveItApp {
             total_synced_items: 0,
             total_copied_bytes: 0,
             total_freed_bytes: 0,
+            manifest_bytes: 0,
+            manifest_raw_lines: 0,
+            manifest_corrupt_lines: 0,
             activities: Vec::new(),
             wifi_server: None,
             wifi_received: Vec::new(),
@@ -226,10 +234,12 @@ impl JustMoveItApp {
             pc_rx: None,
             confirm_reset: false,
             show_all_activity: false,
+            expand_summary_issues: false,
             install_status_msg: None,
             precreate_status_msg: None,
             toast: None,
             scroll_to_top: false,
+            resized_window: None,
             chrome: WindowsChrome::new(),
             last_window_title: "JustMoveIt".to_string(),
             archive_snap: None,
@@ -701,19 +711,39 @@ impl JustMoveItApp {
                     self.transferring = false;
                     self.scanning = true;
                     self.progress = None;
+                    self.expand_summary_issues = false;
                     self.last_summary = Some(summary);
                     self.archive_snap = None;
                     self.chrome.flash_if_unfocused();
                 }
+                WorkerEvent::ManifestCompacted(res) => match res {
+                    Ok(0) => self.notify(ctx, "Sync memory is already compact", false),
+                    Ok(removed) => self.notify(
+                        ctx,
+                        format!(
+                            "Compacted sync memory (removed {} redundant {})",
+                            format_count(removed),
+                            pluralize(removed, "line", "lines")
+                        ),
+                        false,
+                    ),
+                    Err(e) => self.notify(ctx, e, true),
+                },
                 WorkerEvent::ManifestStats {
                     total_synced_items,
                     total_copied_bytes,
                     total_freed_bytes,
+                    manifest_bytes,
+                    manifest_raw_lines,
+                    skipped_corrupt_lines,
                     activities,
                 } => {
                     self.total_synced_items = total_synced_items;
                     self.total_copied_bytes = total_copied_bytes;
                     self.total_freed_bytes = total_freed_bytes;
+                    self.manifest_bytes = manifest_bytes;
+                    self.manifest_raw_lines = manifest_raw_lines;
+                    self.manifest_corrupt_lines = skipped_corrupt_lines;
                     self.activities = activities;
                 }
             }
@@ -918,6 +948,14 @@ impl JustMoveItApp {
 
 impl Drop for JustMoveItApp {
     fn drop(&mut self) {
+        if let Some((w, h)) = self.resized_window {
+            let prev = self.config.initial_window_size();
+            if (w - prev[0]).abs() >= 4.0 || (h - prev[1]).abs() >= 4.0 {
+                self.config.window_width = Some(w.clamp(760.0, 2400.0).round());
+                self.config.window_height = Some(h.clamp(580.0, 1600.0).round());
+                let _ = self.config.save(&self.data_dir);
+            }
+        }
         self.worker.cancel_flag.store(true, Ordering::Relaxed);
         self.pc_cancel.store(true, Ordering::Relaxed);
         self.dup_cancel.store(true, Ordering::Relaxed);
@@ -933,6 +971,13 @@ impl eframe::App for JustMoveItApp {
         self.poll_events(ctx);
         self.handle_input(ctx);
         self.sync_windows_chrome(ctx);
+        let sz = ctx.screen_rect().size();
+        if sz.x >= 760.0 && sz.y >= 580.0 {
+            let initial = self.config.initial_window_size();
+            if (sz.x - initial[0]).abs() >= 4.0 || (sz.y - initial[1]).abs() >= 4.0 {
+                self.resized_window = Some((sz.x, sz.y));
+            }
+        }
         let pal = Palette::for_mode(self.config.dark_mode);
 
         // Top OLED Instrument Navigation Bar
@@ -1839,12 +1884,14 @@ impl JustMoveItApp {
         // 4. VERIFIED TRANSFER RECEIPT BANNER (shown right after transfer)
         if let Some(summary) = self.last_summary.clone() {
             ui.add_space(8.0);
-            let (dismissed, copied_receipt) = render_summary_banner(ui, ctx, &summary, pal);
+            let (dismissed, copied_receipt) =
+                render_summary_banner(ui, ctx, &summary, &mut self.expand_summary_issues, pal);
             if copied_receipt {
                 self.notify(ctx, "Transfer receipt copied", false);
             }
             if dismissed {
                 self.last_summary = None;
+                self.expand_summary_issues = false;
             }
         }
 
@@ -2264,12 +2311,14 @@ impl JustMoveItApp {
 
         if let Some(summary) = self.pc_summary.clone() {
             ui.add_space(12.0);
-            let (dismissed, copied_receipt) = render_summary_banner(ui, ctx, &summary, pal);
+            let (dismissed, copied_receipt) =
+                render_summary_banner(ui, ctx, &summary, &mut self.expand_summary_issues, pal);
             if copied_receipt {
                 self.notify(ctx, "Transfer receipt copied", false);
             }
             if dismissed {
                 self.pc_summary = None;
+                self.expand_summary_issues = false;
             }
         }
 
@@ -2856,6 +2905,7 @@ impl JustMoveItApp {
 
         ui.add_space(12.0);
 
+        let mut export_csv_now = false;
         oled_card(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
             card_header(
@@ -2865,7 +2915,7 @@ impl JustMoveItApp {
                 "Transfer History",
                 Some((&format!("{} RUNS", self.activities.len()), pal.muted)),
             );
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             if self.activities.is_empty() {
                 ui.label(
@@ -2874,6 +2924,19 @@ impl JustMoveItApp {
                         .color(pal.muted),
                 );
             } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Click any row to open its destination folder.")
+                            .size(11.5)
+                            .color(pal.dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if hardware_button(ui, "Export CSV", pal, 26.0) {
+                            export_csv_now = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
                 let limit = if self.show_all_activity {
                     self.activities.len()
                 } else {
@@ -2960,6 +3023,23 @@ impl JustMoveItApp {
                 }
             }
         });
+        if export_csv_now {
+            if let Some(save_path) = rfd::FileDialog::new()
+                .set_title("Export JustMoveIt Activity History")
+                .set_file_name("justmoveit-activity.csv")
+                .add_filter("CSV", &["csv"])
+                .save_file()
+            {
+                match export_activities_csv(&save_path, &self.activities) {
+                    Ok(()) => self.notify(
+                        ctx,
+                        format!("Exported {} runs to CSV", self.activities.len()),
+                        false,
+                    ),
+                    Err(e) => self.notify(ctx, e, true),
+                }
+            }
+        }
     }
 
     fn render_settings(&mut self, ui: &mut Ui, pal: &Palette) {
@@ -3111,10 +3191,80 @@ impl JustMoveItApp {
         // 3. Maintenance & Windows Integration
         oled_card(pal).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            card_header(ui, pal, None, "Sync Memory & Windows App", None);
+            let redundant = self
+                .manifest_raw_lines
+                .saturating_sub(self.total_synced_items);
+            let health_badge = if redundant > 0 || self.manifest_corrupt_lines > 0 {
+                (format!("{redundant} REDUNDANT"), pal.orange)
+            } else {
+                ("HEALTHY".to_string(), pal.accent)
+            };
+            card_header(
+                ui,
+                pal,
+                Some(health_badge.1),
+                "Sync Memory & Windows App",
+                Some((&health_badge.0, health_badge.1)),
+            );
+            ui.add_space(6.0);
+
+            ui.columns(3, |cols| {
+                telemetry_tile(
+                    &mut cols[0],
+                    "Tracked Items",
+                    &format_count(self.total_synced_items),
+                    Some("Deduplicated fingerprints"),
+                    Some(pal.ink),
+                    pal,
+                );
+                let disk_sub = if redundant > 0 {
+                    format!("{} lines ({} compactable)", self.manifest_raw_lines, redundant)
+                } else {
+                    format!("{} lines · compact", self.manifest_raw_lines)
+                };
+                telemetry_tile(
+                    &mut cols[1],
+                    "Manifest Size",
+                    &format_bytes(self.manifest_bytes),
+                    Some(&disk_sub),
+                    Some(if redundant > 0 { pal.orange } else { pal.accent }),
+                    pal,
+                );
+                telemetry_tile(
+                    &mut cols[2],
+                    "Activity Runs",
+                    &format_count(self.activities.len()),
+                    Some("Exportable on Activity tab"),
+                    Some(pal.ink),
+                    pal,
+                );
+            });
+
             ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
+                if hardware_button(ui, "Compact Sync Memory", pal, 32.0) {
+                    let _ = self.worker.tx.send(WorkerCommand::CompactManifest);
+                }
+
+                if hardware_button(ui, "Open App Data", pal, 32.0) {
+                    if std::fs::create_dir_all(&self.data_dir).is_ok() {
+                        open_folder_in_explorer(&self.data_dir);
+                    } else {
+                        self.notify(ui.ctx(), "Cannot open app data folder", true);
+                    }
+                }
+
+                if hardware_button(ui, "Repair Start Menu Shortcut", pal, 32.0) {
+                    match install::install_current_exe() {
+                        Ok(_) => {
+                            self.install_status_msg = None;
+                            self.notify(ui.ctx(), "Start Menu shortcut repaired", false);
+                        }
+                        Err(e) => self.install_status_msg = Some(format!("Error: {e}")),
+                    }
+                }
+
                 if !self.confirm_reset {
                     if hardware_button(ui, "Reset Backup Memory", pal, 32.0) {
                         self.confirm_reset = true;
@@ -3137,17 +3287,6 @@ impl JustMoveItApp {
                     }
                     if hardware_button(ui, "Cancel", pal, 32.0) {
                         self.confirm_reset = false;
-                    }
-                }
-
-                ui.add_space(8.0);
-                if hardware_button(ui, "Repair Start Menu Shortcut", pal, 32.0) {
-                    match install::install_current_exe() {
-                        Ok(_) => {
-                            self.install_status_msg = None;
-                            self.notify(ui.ctx(), "Start Menu shortcut repaired", false);
-                        }
-                        Err(e) => self.install_status_msg = Some(format!("Error: {e}")),
                     }
                 }
             });
@@ -3612,6 +3751,7 @@ fn render_summary_banner(
     ui: &mut Ui,
     ctx: &egui::Context,
     summary: &TransferSummary,
+    expand_issues: &mut bool,
     pal: &Palette,
 ) -> (bool, bool) {
     let has_issues = summary.failed_count > 0 || summary.delete_failed_count > 0;
@@ -3744,7 +3884,7 @@ fn render_summary_banner(
                     open_folder_in_explorer(&summary.destination);
                 }
                 if hardware_button(ui, "Copy Receipt", pal, 28.0) {
-                    let receipt = format!(
+                    let mut receipt = format!(
                         "JustMoveIt v{} — {}\nCopied: {} ({})\nSHA-256 Verified: {}\nFreed: {} ({} items)\nDuration: {}\nDestination: {}",
                         install::APP_VERSION,
                         title,
@@ -3756,6 +3896,12 @@ fn render_summary_banner(
                         format_duration(summary.elapsed_secs),
                         summary.destination.display()
                     );
+                    if !summary.issues.is_empty() {
+                        receipt.push_str(&format!("\nWarnings ({}):", summary.issues.len()));
+                        for iss in summary.issues.iter().take(20) {
+                            receipt.push_str(&format!("\n- {iss}"));
+                        }
+                    }
                     ctx.copy_text(receipt);
                     copied_receipt = true;
                 }
@@ -3764,7 +3910,12 @@ fn render_summary_banner(
 
         if !summary.issues.is_empty() {
             ui.add_space(8.0);
-            for issue in summary.issues.iter().take(5) {
+            let show_n = if *expand_issues {
+                summary.issues.len()
+            } else {
+                5
+            };
+            for issue in summary.issues.iter().take(show_n) {
                 ui.label(
                     RichText::new(format!("• {issue}"))
                         .size(11.5)
@@ -3772,15 +3923,45 @@ fn render_summary_banner(
                 );
             }
             if summary.issues.len() > 5 {
-                ui.label(
-                    RichText::new(format!("...and {} more warnings", summary.issues.len() - 5))
-                        .size(11.5)
-                        .color(pal.muted),
-                );
+                ui.add_space(4.0);
+                let toggle_lbl = if *expand_issues {
+                    "Show fewer warnings".to_string()
+                } else {
+                    format!("Show all {} warnings", summary.issues.len())
+                };
+                if hardware_button(ui, &toggle_lbl, pal, 24.0) {
+                    *expand_issues = !*expand_issues;
+                }
             }
         }
     });
     (dismissed, copied_receipt)
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn export_activities_csv(path: &Path, activities: &[ActivityRecord]) -> Result<(), String> {
+    let mut out = String::from("timestamp,source,action,items,bytes_moved,bytes_freed,warnings,destination\n");
+    for rec in activities {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            csv_escape(&rec.timestamp.to_rfc3339()),
+            csv_escape(&rec.source),
+            csv_escape(&rec.action),
+            rec.item_count,
+            rec.bytes_moved,
+            rec.bytes_freed,
+            rec.warnings,
+            csv_escape(&rec.destination),
+        ));
+    }
+    std::fs::write(path, out).map_err(|e| format!("Failed saving CSV: {e}"))
 }
 
 fn format_count(n: usize) -> String {
@@ -4143,5 +4324,28 @@ mod tests {
             &s.shape,
             egui::Shape::Text(t) if t.galley.text() == "ARCHIVE STORAGE SPECTRUM"
         )));
+    }
+
+    #[test]
+    fn activity_csv_export_escapes_commas_and_quotes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let csv_path = tmp.path().join("out.csv");
+        let records = vec![ActivityRecord {
+            timestamp: chrono::DateTime::from_timestamp(1_766_664_000, 0).unwrap(),
+            source: "Apple \"Pro\", iPhone".into(),
+            action: "Moved & freed space".into(),
+            item_count: 12,
+            bytes_moved: 1024,
+            bytes_freed: 1024,
+            destination: r"D:\Archive\24_December, 2025".into(),
+            warnings: 0,
+        }];
+        export_activities_csv(&csv_path, &records).unwrap();
+        let text = std::fs::read_to_string(&csv_path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("timestamp,source,action,"));
+        assert!(lines[1].contains("\"Apple \"\"Pro\"\", iPhone\""));
+        assert!(lines[1].contains("\"D:\\Archive\\24_December, 2025\""));
     }
 }

@@ -137,10 +137,11 @@ fn main() {
         i += 1;
     }
 
+    let initial_size = justmoveit::config::AppConfig::load(&data_dir).initial_window_size();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("JustMoveIt")
-            .with_inner_size([900.0, 720.0])
+            .with_inner_size(initial_size)
             .with_min_inner_size([760.0, 580.0])
             .with_icon(build_window_icon()),
         ..Default::default()

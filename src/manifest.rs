@@ -34,8 +34,8 @@ pub struct SyncManifest {
     activity_path: PathBuf,
     /// Maps stable `(lowercase_name, size, created_ts)` -> latest ManifestEntry
     by_fingerprint: HashMap<FingerprintKey, ManifestEntry>,
-    entries: Vec<ManifestEntry>,
     activities: Vec<ActivityRecord>,
+    pub raw_line_count: usize,
     pub skipped_corrupt_lines: usize,
     /// Persistent buffered append handle to avoid thousands of open/close + AV scan stalls per run.
     manifest_writer: Option<BufWriter<File>>,
@@ -57,6 +57,7 @@ impl SyncManifest {
                 if trimmed.is_empty() {
                     continue;
                 }
+                store.raw_line_count += 1;
                 match serde_json::from_str::<ManifestEntry>(trimmed) {
                     Ok(entry) => store.index_entry(entry),
                     Err(_) => store.skipped_corrupt_lines += 1,
@@ -106,8 +107,7 @@ impl SyncManifest {
                     *existing = entry.clone();
                 }
             })
-            .or_insert_with(|| entry.clone());
-        self.entries.push(entry);
+            .or_insert(entry);
     }
 
     /// Checks if an item has been backed up to PC (regardless of whether it was deleted from iPhone).
@@ -152,6 +152,7 @@ impl SyncManifest {
             .map_err(|e| format!("Failed to encode manifest record: {e}"))?;
         if let Some(w) = &mut self.manifest_writer {
             writeln!(w, "{line}").map_err(|e| format!("Failed to write manifest: {e}"))?;
+            self.raw_line_count += 1;
             self.unflushed_writes += 1;
             if self.unflushed_writes >= 16 {
                 w.flush()
@@ -226,9 +227,60 @@ impl SyncManifest {
                 .map_err(|e| format!("Failed to reset sync memory: {e}"))?;
         }
         self.by_fingerprint.clear();
-        self.entries.clear();
+        self.raw_line_count = 0;
         self.skipped_corrupt_lines = 0;
         Ok(())
+    }
+
+    /// Atomically rewrites `manifest.jsonl` keeping only the latest deduplicated entry per file,
+    /// reclaiming duplicate Move-mode lines and stripping any corrupt lines.
+    /// Returns the number of redundant/corrupt lines removed.
+    pub fn compact(&mut self) -> Result<usize, String> {
+        self.close_writer();
+        let before = self.raw_line_count;
+        if let Some(parent) = self.manifest_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create manifest directory: {e}"))?;
+        }
+        let tmp_path = self.manifest_path.with_extension("jsonl.tmp");
+        let file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed creating compacted manifest: {e}"))?;
+        let mut bw = BufWriter::with_capacity(64 * 1024, file);
+        let mut entries: Vec<&ManifestEntry> = self.by_fingerprint.values().collect();
+        entries.sort_by(|a, b| a.synced_at.cmp(&b.synced_at).then_with(|| a.name.cmp(&b.name)));
+        for entry in &entries {
+            let line = serde_json::to_string(entry)
+                .map_err(|e| format!("Failed encoding manifest entry: {e}"))?;
+            writeln!(bw, "{line}").map_err(|e| format!("Failed writing compacted manifest: {e}"))?;
+        }
+        bw.flush()
+            .map_err(|e| format!("Failed flushing compacted manifest: {e}"))?;
+        let f = bw
+            .into_inner()
+            .map_err(|e| format!("Failed finalizing compacted manifest: {}", e.error()))?;
+        let _ = f.sync_all();
+        drop(f);
+        fs::rename(&tmp_path, &self.manifest_path)
+            .map_err(|e| format!("Failed replacing manifest: {e}"))?;
+
+        let after = entries.len();
+        self.raw_line_count = after;
+        self.skipped_corrupt_lines = 0;
+        Ok(before.saturating_sub(after))
+    }
+
+    /// Compacts automatically when redundant lines exceed `2x unique + 256` (e.g. after big Move runs).
+    pub fn auto_compact_if_bloated(&mut self) {
+        let unique = self.by_fingerprint.len();
+        if self.raw_line_count > unique.saturating_mul(2).saturating_add(256)
+            || self.skipped_corrupt_lines > 0
+        {
+            let _ = self.compact();
+        }
+    }
+
+    pub fn manifest_file_bytes(&self) -> u64 {
+        fs::metadata(&self.manifest_path).map(|m| m.len()).unwrap_or(0)
     }
 
     pub fn activities(&self) -> &[ActivityRecord] {
@@ -369,5 +421,59 @@ mod tests {
         assert!(manifest.is_synced_for_mode("iphone", &item, TransferMode::BackupOnly));
         // MoveAndFreeSpace does NOT skip it (needs delete retry!)
         assert!(!manifest.is_synced_for_mode("iphone", &item, TransferMode::MoveAndFreeSpace));
+    }
+
+    #[test]
+    fn manifest_compact_deduplicates_lines_and_preserves_deleted_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manifest = SyncManifest::load(tmp.path());
+        // Simulate Move mode writing deleted_from_device=false, then deleted_from_device=true
+        manifest
+            .record_synced(ManifestEntry {
+                device_id: "iphone".into(),
+                persistent_id: "p1".into(),
+                name: "IMG_100.HEIC".into(),
+                size: 4096,
+                created_ts: 1750000000,
+                sha256: "abc".into(),
+                dest_path: "D:\\out\\IMG_100.HEIC".into(),
+                deleted_from_device: false,
+                synced_at: Utc::now(),
+            })
+            .unwrap();
+        manifest
+            .record_synced(ManifestEntry {
+                device_id: "iphone".into(),
+                persistent_id: "p1".into(),
+                name: "IMG_100.HEIC".into(),
+                size: 4096,
+                created_ts: 1750000000,
+                sha256: "abc".into(),
+                dest_path: "D:\\out\\IMG_100.HEIC".into(),
+                deleted_from_device: true,
+                synced_at: Utc::now(),
+            })
+            .unwrap();
+        assert_eq!(manifest.raw_line_count, 2);
+        assert_eq!(manifest.total_synced_items(), 1);
+
+        let removed = manifest.compact().unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(manifest.raw_line_count, 1);
+
+        let reloaded = SyncManifest::load(tmp.path());
+        assert_eq!(reloaded.raw_line_count, 1);
+        assert_eq!(reloaded.total_synced_items(), 1);
+        let item = DeviceItem {
+            object_id: "o1".into(),
+            persistent_id: "p1".into(),
+            name: "IMG_100.HEIC".into(),
+            relative_folder: "DCIM".into(),
+            size: 4096,
+            created_at: DateTime::from_timestamp(1750000000, 0).unwrap(),
+            kind: MediaKind::Photo,
+            can_delete: true,
+        };
+        assert!(reloaded.is_synced_for_mode("iphone", &item, TransferMode::MoveAndFreeSpace));
     }
 }

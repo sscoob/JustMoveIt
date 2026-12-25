@@ -32,6 +32,15 @@ $IsccCandidates = @(
     (Join-Path (Split-Path -Parent (Split-Path -Parent $RepoRoot)) "_Tools\InnoSetup\ISCC.exe")
 ) | Where-Object { $_ -and (Test-Path $_) }
 $Iscc = $IsccCandidates | Select-Object -First 1
+$AppVer = (Select-String -Path (Join-Path $RepoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+$SetupName = "JustMoveIt-Setup-$AppVer.exe"
+$SetupPath = Join-Path $DistDir $SetupName
+
+# Clean stale setup binaries from previous versions so dist\ stays tidy
+Get-ChildItem -Path $DistDir -Filter "JustMoveIt-Setup-*.exe" -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -ne $SetupName } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+
 if ($Iscc) {
     Write-Host "[4/4] Building Inno Setup installer..."
     & $Iscc (Join-Path $RepoRoot "installer\JustMoveIt.iss")
@@ -39,5 +48,20 @@ if ($Iscc) {
 } else {
     Write-Host "[4/4] Inno Setup (ISCC.exe) not found; skipped installer build."
 }
+
+# Generate SHA256SUMS.txt for release artifacts
+$SumLines = @()
+if (Test-Path $SetupPath) {
+    $h = (Get-FileHash $SetupPath -Algorithm SHA256).Hash.ToLower()
+    $SumLines += "$h  $SetupName"
+}
+$hExe = (Get-FileHash $DistExe -Algorithm SHA256).Hash.ToLower()
+$SumLines += "$hExe  JustMoveIt.exe"
+[System.IO.File]::WriteAllText(
+    (Join-Path $DistDir "SHA256SUMS.txt"),
+    (($SumLines -join "`n") + "`n"),
+    (New-Object System.Text.UTF8Encoding($false))
+)
+Write-Host "Wrote dist\SHA256SUMS.txt"
 
 Write-Host "Release build complete."

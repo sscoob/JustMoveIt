@@ -21,6 +21,8 @@ pub struct AppConfig {
     pub sound_on_complete: bool,
     pub dark_mode: bool,
     pub ui_version: u32,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -41,6 +43,8 @@ impl Default for AppConfig {
             sound_on_complete: true,
             dark_mode: true,
             ui_version: 2,
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -92,6 +96,13 @@ impl AppConfig {
         let current = cfg.destination_dir.clone();
         cfg.record_destination(current);
         cfg
+    }
+
+    /// Returns clamped persisted window dimensions (defaults to `900 x 720` when unset).
+    pub fn initial_window_size(&self) -> [f32; 2] {
+        let w = self.window_width.unwrap_or(900.0).clamp(760.0, 2400.0);
+        let h = self.window_height.unwrap_or(720.0).clamp(580.0, 1600.0);
+        [w, h]
     }
 
     /// Sets `destination_dir` and records it at the front of `recent_destinations` (up to 5 unique paths).

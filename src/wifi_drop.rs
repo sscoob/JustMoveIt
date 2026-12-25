@@ -1,4 +1,4 @@
-use crate::archive::{extract_media_date, ArchiveIndex};
+use crate::archive::{extract_media_date_for_name, ArchiveIndex};
 use crate::engine::{resolve_unique_or_identical, DestResolution};
 use crate::manifest::SyncManifest;
 use crate::model::{sanitize_filename, ActivityRecord, FolderLayout, MediaKind};
@@ -458,9 +458,9 @@ fn handle_client(
             drop(out);
             let sha = hex::encode(hasher.finalize());
 
-            // Determine exact sorted folder using file type + EXIF/MP4 capture date (or today if plain doc)
+            // Determine exact sorted folder using file type + EXIF/MP4 capture date (or filename/today if plain doc)
             let now = Utc::now();
-            let file_dt = extract_media_date(&part_path, now);
+            let file_dt = extract_media_date_for_name(&part_path, &safe_name, now);
             let local_dt = file_dt.with_timezone(&Local);
             let kind = MediaKind::classify(&safe_name);
             let category = kind.folder_name();

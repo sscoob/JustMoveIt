@@ -1055,3 +1055,84 @@ fn wifi_drop_live_target_update_and_plus_filename_preservation() {
 
     srv.stop();
 }
+
+#[test]
+fn wifi_drop_reads_quicktime_date_and_filename_date_from_staged_jmi_part() {
+    use justmoveit::wifi_drop::WifiDropServer;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("archive");
+    let data = tmp.path().join("appdata");
+
+    let mut srv = WifiDropServer::start_on_addr(
+        "127.0.0.1",
+        Some(0),
+        dest.clone(),
+        data.clone(),
+        FolderLayout::ArchiveTimeline,
+        2024,
+        None,
+    )
+    .unwrap();
+    let port = srv.info.port;
+    let token = srv.info.token.clone();
+
+    let upload = |raw_header_name: &str, body: &[u8]| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        let req = format!(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Token: {token}\r\nX-Filename: {raw_header_name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. Upload a minimal QuickTime MOV carrying `com.apple.quicktime.creationdate` = 2024-11-18
+    //    (proves `.jmi-part` staging still dispatches `.MOV` correctly instead of seeing `.jmi-part`!)
+    fn wrap_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        out
+    }
+    let key_atom = wrap_box(b"mdta", b"com.apple.quicktime.creationdate");
+    let mut keys_payload = Vec::new();
+    keys_payload.extend_from_slice(&0u32.to_be_bytes());
+    keys_payload.extend_from_slice(&1u32.to_be_bytes());
+    keys_payload.extend_from_slice(&key_atom);
+    let keys = wrap_box(b"keys", &keys_payload);
+    let mut data_payload = Vec::new();
+    data_payload.extend_from_slice(&1u32.to_be_bytes());
+    data_payload.extend_from_slice(&0u32.to_be_bytes());
+    data_payload.extend_from_slice(b"2024-11-18T18:20:00+0800");
+    let ilst = wrap_box(b"ilst", &wrap_box(&1u32.to_be_bytes(), &wrap_box(b"data", &data_payload)));
+    let mut meta_payload = Vec::new();
+    meta_payload.extend_from_slice(&keys);
+    meta_payload.extend_from_slice(&ilst);
+    let moov = wrap_box(b"moov", &wrap_box(b"meta", &meta_payload));
+
+    let r1 = upload("CLIP_9911.MOV", &moov);
+    assert!(r1.contains("200 OK"), "r1={r1}");
+    assert!(
+        dest.join("Videos/11_November, 2024/CLIP_9911.MOV").exists(),
+        "Expected QuickTime MOV to sort into 11_November, 2024! resp={r1}"
+    );
+
+    // 2. Upload a PNG screenshot without EXIF -> filename date sorts into 17_May, 2025!
+    let r2 = upload("Screenshot%202025-05-12%20090000.png", b"fake-png-bytes");
+    assert!(r2.contains("200 OK"), "r2={r2}");
+    assert!(
+        dest.join("Photos/17_May, 2025/Screenshot 2025-05-12 090000.png")
+            .exists(),
+        "Expected date-stamped PNG to sort into 17_May, 2025! resp={r2}"
+    );
+
+    srv.stop();
+}

@@ -1,4 +1,4 @@
-use crate::archive::{extract_media_date, ArchiveIndex};
+use crate::archive::{extract_media_date_for_name, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::device::DeviceBackend;
 use crate::manifest::{ManifestEntry, SyncManifest};
@@ -646,7 +646,7 @@ pub fn execute_transfer(
             let true_date = if job.item.kind == MediaKind::Sidecar {
                 job.initial_date
             } else {
-                extract_media_date(&job.part_path, job.initial_date)
+                extract_media_date_for_name(&job.part_path, &job.item.name, job.initial_date)
             };
 
             let (desired_path, _, _) = resolve_item_destination(
@@ -1199,6 +1199,7 @@ pub fn execute_transfer(
 
     let _ = manifest.flush();
     manifest.close_writer();
+    manifest.auto_compact_if_bloated();
 
     // Remove staging folder if empty
     let _ = fs::remove_dir(&staging_dir);
@@ -1250,6 +1251,7 @@ pub enum WorkerCommand {
     ResetManifest {
         config: AppConfig,
     },
+    CompactManifest,
     ReloadManifest,
     Shutdown,
 }
@@ -1261,10 +1263,14 @@ pub enum WorkerEvent {
     ScanError(String),
     Progress(TransferProgress),
     TransferFinished(TransferSummary),
+    ManifestCompacted(Result<usize, String>),
     ManifestStats {
         total_synced_items: usize,
         total_copied_bytes: u64,
         total_freed_bytes: u64,
+        manifest_bytes: u64,
+        manifest_raw_lines: usize,
+        skipped_corrupt_lines: usize,
         activities: Vec<ActivityRecord>,
     },
 }
@@ -1328,6 +1334,9 @@ impl WorkerHandle {
                     total_synced_items: m.total_synced_items(),
                     total_copied_bytes: m.total_lifetime_copied_bytes(),
                     total_freed_bytes: m.total_lifetime_freed_bytes(),
+                    manifest_bytes: m.manifest_file_bytes(),
+                    manifest_raw_lines: m.raw_line_count,
+                    skipped_corrupt_lines: m.skipped_corrupt_lines,
                     activities: m.activities().to_vec(),
                 });
             };
@@ -1549,6 +1558,11 @@ impl WorkerHandle {
                                         &mut cached_scan,
                                     );
                                 }
+                            }
+                            WorkerCommand::CompactManifest => {
+                                let res = manifest.compact();
+                                emit_stats(&manifest);
+                                emit(WorkerEvent::ManifestCompacted(res));
                             }
                             WorkerCommand::ReloadManifest => {
                                 manifest = SyncManifest::load(&data_dir);

@@ -678,9 +678,25 @@ fn canonical_keeper_rank(path: &Path) -> (bool, bool, usize, String) {
 }
 
 /// Extracts the true capture date from a local photo (EXIF DateTimeOriginal for JPEG/HEIC/PNG/TIFF/WebP/DNG)
-/// or video (QuickTime/MP4 `mvhd` atom creation time), falling back to `fallback`.
+/// or video (Apple QuickTime `com.apple.quicktime.creationdate` or ISO-BMFF `mvhd` atom),
+/// then checks conservative filename date patterns (e.g. `IMG_20251224_143000.jpg`, `Screenshot 2025-12-24`),
+/// falling back to `fallback`.
 pub fn extract_media_date(path: &Path, fallback: DateTime<Utc>) -> DateTime<Utc> {
-    let ext = path
+    let original_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    extract_media_date_for_name(path, original_name, fallback)
+}
+
+/// Like `extract_media_date`, but uses `original_name` for extension dispatch and filename date fallback.
+/// Essential when reading from staged `.jmi-part` temp files whose on-disk extension is `.jmi-part`!
+pub fn extract_media_date_for_name(
+    path: &Path,
+    original_name: &str,
+    fallback: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let ext = Path::new(original_name)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
@@ -693,14 +709,95 @@ pub fn extract_media_date(path: &Path, fallback: DateTime<Utc>) -> DateTime<Utc>
             }
         }
         "mov" | "mp4" | "m4v" | "3gp" => {
-            if let Some(dt) = read_mp4_mvhd_datetime(path) {
+            if let Some(dt) = read_mp4_datetime(path) {
                 return dt;
             }
         }
         _ => {}
     }
 
+    if let Some(dt) = extract_filename_date(original_name) {
+        return dt;
+    }
+
     fallback
+}
+
+/// Conservative capture-date extraction from common date-stamped filenames (e.g. `IMG_20251224_143012.jpg`,
+/// `VID_20251224_143012.mp4`, `Screenshot 2025-12-24 143012.png`, `WhatsApp Image 2025-12-24 at ...`).
+/// Strictly validates calendar dates (`2000..=2099`) and ignores plain sequence numbers like `IMG_4821.HEIC`.
+pub fn extract_filename_date(filename: &str) -> Option<DateTime<Utc>> {
+    use chrono::NaiveDate;
+    let stem = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename);
+    let stem = stem.rsplit_once('.').map(|(s, _)| s).unwrap_or(stem);
+    let bytes = stem.as_bytes();
+
+    // 1. Separated YYYY-MM-DD or YYYY_MM_DD or YYYY.MM.DD (bounded by non-digits)
+    if bytes.len() >= 10 {
+        for i in 0..=bytes.len() - 10 {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 10 < bytes.len() && bytes[i + 10].is_ascii_digit();
+            if prev_digit || next_digit {
+                continue;
+            }
+            let sep1 = bytes[i + 4];
+            let sep2 = bytes[i + 7];
+            if sep1 == sep2 && matches!(sep1, b'-' | b'_' | b'.') {
+                if let (Ok(y), Ok(m), Ok(d)) = (
+                    std::str::from_utf8(&bytes[i..i + 4]).ok()?.parse::<i32>(),
+                    std::str::from_utf8(&bytes[i + 5..i + 7]).ok()?.parse::<u32>(),
+                    std::str::from_utf8(&bytes[i + 8..i + 10]).ok()?.parse::<u32>(),
+                ) {
+                    if (2000..=2099).contains(&y) {
+                        if let Some(nd) = NaiveDate::from_ymd_opt(y, m, d) {
+                            let ndt = nd.and_hms_opt(12, 0, 0)?;
+                            return Some(
+                                Local
+                                    .from_local_datetime(&ndt)
+                                    .earliest()
+                                    .map(|dt| dt.with_timezone(&Utc))
+                                    .unwrap_or_else(|| Utc.from_utc_datetime(&ndt)),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Compact YYYYMMDD (must be bounded by non-digits AND preceded by start/prefix or followed by time/sep)
+    if bytes.len() >= 8 {
+        for i in 0..=bytes.len() - 8 {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 8 < bytes.len() && bytes[i + 8].is_ascii_digit();
+            if prev_digit || next_digit {
+                continue;
+            }
+            if !bytes[i..i + 8].iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let y: i32 = std::str::from_utf8(&bytes[i..i + 4]).ok()?.parse().ok()?;
+            let m: u32 = std::str::from_utf8(&bytes[i + 4..i + 6]).ok()?.parse().ok()?;
+            let d: u32 = std::str::from_utf8(&bytes[i + 6..i + 8]).ok()?.parse().ok()?;
+            if (2000..=2099).contains(&y) {
+                if let Some(nd) = NaiveDate::from_ymd_opt(y, m, d) {
+                    let ndt = nd.and_hms_opt(12, 0, 0)?;
+                    return Some(
+                        Local
+                            .from_local_datetime(&ndt)
+                            .earliest()
+                            .map(|dt| dt.with_timezone(&Utc))
+                            .unwrap_or_else(|| Utc.from_utc_datetime(&ndt)),
+                    );
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn read_exif_datetime(path: &Path) -> Option<DateTime<Utc>> {
@@ -738,37 +835,47 @@ fn parse_exif_date_string(raw: &str) -> Option<DateTime<Utc>> {
     None
 }
 
-/// Reads the QuickTime / ISO-BMFF `moov -> mvhd` creation timestamp (seconds since 1904-01-01 UTC).
-fn read_mp4_mvhd_datetime(path: &Path) -> Option<DateTime<Utc>> {
+/// Reads video capture timestamp from a QuickTime / MP4 container:
+/// prefers Apple's timezone-aware `moov -> meta -> com.apple.quicktime.creationdate`,
+/// falling back to `moov -> mvhd` creation time (seconds since 1904-01-01 UTC).
+fn read_mp4_datetime(path: &Path) -> Option<DateTime<Utc>> {
     let mut f = File::open(path).ok()?;
     let file_len = f.metadata().ok()?.len();
-    find_mvhd_in_range(&mut f, 0, file_len, 0)
+    let mut qt_date: Option<DateTime<Utc>> = None;
+    let mut mvhd_date: Option<DateTime<Utc>> = None;
+    scan_mp4_boxes(&mut f, 0, file_len, 0, &mut qt_date, &mut mvhd_date);
+    qt_date.or(mvhd_date)
 }
 
-fn find_mvhd_in_range(
+fn scan_mp4_boxes(
     f: &mut File,
     start: u64,
     end: u64,
     depth: usize,
-) -> Option<DateTime<Utc>> {
-    if depth > 4 || start + 8 > end {
-        return None;
+    qt_date: &mut Option<DateTime<Utc>>,
+    mvhd_date: &mut Option<DateTime<Utc>>,
+) {
+    if depth > 4 || start + 8 > end || qt_date.is_some() {
+        return;
     }
 
     let mut pos = start;
     let mut hdr = [0u8; 8];
     while pos + 8 <= end {
-        f.seek(SeekFrom::Start(pos)).ok()?;
-        f.read_exact(&mut hdr).ok()?;
+        if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr).is_err() {
+            return;
+        }
         let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
         let kind = &hdr[4..8];
 
         let (box_size, header_len) = if size32 == 1 {
             if pos + 16 > end {
-                return None;
+                return;
             }
             let mut ext = [0u8; 8];
-            f.read_exact(&mut ext).ok()?;
+            if f.read_exact(&mut ext).is_err() {
+                return;
+            }
             (u64::from_be_bytes(ext), 16u64)
         } else if size32 == 0 {
             (end - pos, 8u64)
@@ -777,37 +884,55 @@ fn find_mvhd_in_range(
         };
 
         if box_size < header_len || pos + box_size > end {
-            return None;
+            return;
         }
 
+        let payload_start = pos + header_len;
+        let box_end = pos + box_size;
+
         if kind == b"moov" {
-            if let Some(dt) = find_mvhd_in_range(f, pos + header_len, pos + box_size, depth + 1) {
-                return Some(dt);
+            scan_mp4_boxes(f, payload_start, box_end, depth + 1, qt_date, mvhd_date);
+            if qt_date.is_some() {
+                return;
             }
-        } else if kind == b"mvhd" {
-            let payload_start = pos + header_len;
-            if payload_start + 12 <= pos + box_size {
-                f.seek(SeekFrom::Start(payload_start)).ok()?;
-                let mut version_flags = [0u8; 4];
-                f.read_exact(&mut version_flags).ok()?;
+        } else if kind == b"meta" && qt_date.is_none() {
+            let payload_len = box_end.saturating_sub(payload_start);
+            if payload_len > 8 && payload_len <= 2 * 1024 * 1024 {
+                let mut buf = vec![0u8; payload_len as usize];
+                if f.seek(SeekFrom::Start(payload_start)).is_ok() && f.read_exact(&mut buf).is_ok()
+                {
+                    if let Some(dt) = parse_quicktime_meta_creation_date(&buf) {
+                        *qt_date = Some(dt);
+                        return;
+                    }
+                }
+            }
+        } else if kind == b"mvhd"
+            && mvhd_date.is_none()
+            && payload_start + 12 <= box_end
+            && f.seek(SeekFrom::Start(payload_start)).is_ok()
+        {
+            let mut version_flags = [0u8; 4];
+            if f.read_exact(&mut version_flags).is_ok() {
                 let version = version_flags[0];
-                let qt_secs: u64 = if version == 1 {
+                let qt_secs: Option<u64> = if version == 1 {
                     let mut b8 = [0u8; 8];
-                    f.read_exact(&mut b8).ok()?;
-                    u64::from_be_bytes(b8)
+                    f.read_exact(&mut b8).ok().map(|_| u64::from_be_bytes(b8))
                 } else {
                     let mut b4 = [0u8; 4];
-                    f.read_exact(&mut b4).ok()?;
-                    u32::from_be_bytes(b4) as u64
+                    f.read_exact(&mut b4)
+                        .ok()
+                        .map(|_| u32::from_be_bytes(b4) as u64)
                 };
                 // Seconds between 1904-01-01 and 1970-01-01
                 const QT_TO_UNIX: u64 = 2_082_844_800;
-                if qt_secs > QT_TO_UNIX + 946_684_800 {
-                    // Sanity check: > year 2000
-                    let unix_secs = (qt_secs - QT_TO_UNIX) as i64;
-                    if let Some(dt) = DateTime::from_timestamp(unix_secs, 0) {
-                        if dt.year() >= 2000 && dt.year() <= 2100 {
-                            return Some(dt);
+                if let Some(secs) = qt_secs {
+                    if secs > QT_TO_UNIX + 946_684_800 {
+                        let unix_secs = (secs - QT_TO_UNIX) as i64;
+                        if let Some(dt) = DateTime::from_timestamp(unix_secs, 0) {
+                            if dt.year() >= 2000 && dt.year() <= 2100 {
+                                *mvhd_date = Some(dt);
+                            }
                         }
                     }
                 }
@@ -816,8 +941,124 @@ fn find_mvhd_in_range(
 
         pos = pos.saturating_add(box_size);
     }
+}
 
+/// Parses `com.apple.quicktime.creationdate` from a `moov -> meta` payload (both QuickTime raw `meta`
+/// and ISO-BMFF fullbox 4-byte-prefixed `meta`).
+fn parse_quicktime_meta_creation_date(meta_payload: &[u8]) -> Option<DateTime<Utc>> {
+    // QuickTime `.mov` starts child atoms at offset 0; ISO-BMFF `.mp4` has 4 bytes version+flags first.
+    let start_offset = if meta_payload.len() >= 8
+        && matches!(&meta_payload[4..8], b"hdlr" | b"keys" | b"ilst")
+    {
+        0
+    } else if meta_payload.len() >= 12
+        && matches!(&meta_payload[8..12], b"hdlr" | b"keys" | b"ilst")
+    {
+        4
+    } else {
+        0
+    };
+
+    let mut target_key_idx: Option<u32> = None;
+    let mut ilst_slice: Option<&[u8]> = None;
+
+    let mut pos = start_offset;
+    while pos + 8 <= meta_payload.len() {
+        let sz = u32::from_be_bytes([
+            meta_payload[pos],
+            meta_payload[pos + 1],
+            meta_payload[pos + 2],
+            meta_payload[pos + 3],
+        ]) as usize;
+        if sz < 8 || pos + sz > meta_payload.len() {
+            break;
+        }
+        let tag = &meta_payload[pos + 4..pos + 8];
+        let body = &meta_payload[pos + 8..pos + sz];
+        if tag == b"keys" && body.len() >= 8 {
+            let count = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            let mut kpos = 8usize;
+            for idx in 1..=count {
+                if kpos + 8 > body.len() {
+                    break;
+                }
+                let ksz = u32::from_be_bytes([
+                    body[kpos],
+                    body[kpos + 1],
+                    body[kpos + 2],
+                    body[kpos + 3],
+                ]) as usize;
+                if ksz < 8 || kpos + ksz > body.len() {
+                    break;
+                }
+                let key_name = &body[kpos + 8..kpos + ksz];
+                if key_name == b"com.apple.quicktime.creationdate" {
+                    target_key_idx = Some(idx);
+                    break;
+                }
+                kpos += ksz;
+            }
+        } else if tag == b"ilst" {
+            ilst_slice = Some(body);
+        }
+        pos += sz;
+    }
+
+    let (key_idx, ilst) = (target_key_idx?, ilst_slice?);
+    let mut ipos = 0usize;
+    while ipos + 8 <= ilst.len() {
+        let isz =
+            u32::from_be_bytes([ilst[ipos], ilst[ipos + 1], ilst[ipos + 2], ilst[ipos + 3]])
+                as usize;
+        if isz < 8 || ipos + isz > ilst.len() {
+            break;
+        }
+        let item_idx = u32::from_be_bytes([
+            ilst[ipos + 4],
+            ilst[ipos + 5],
+            ilst[ipos + 6],
+            ilst[ipos + 7],
+        ]);
+        if item_idx == key_idx {
+            let item_body = &ilst[ipos + 8..ipos + isz];
+            let mut dpos = 0usize;
+            while dpos + 16 <= item_body.len() {
+                let dsz = u32::from_be_bytes([
+                    item_body[dpos],
+                    item_body[dpos + 1],
+                    item_body[dpos + 2],
+                    item_body[dpos + 3],
+                ]) as usize;
+                if dsz < 16 || dpos + dsz > item_body.len() {
+                    break;
+                }
+                if &item_body[dpos + 4..dpos + 8] == b"data" {
+                    let raw = std::str::from_utf8(&item_body[dpos + 16..dpos + dsz]).ok()?;
+                    return parse_quicktime_iso_date(raw);
+                }
+                dpos += dsz;
+            }
+        }
+        ipos += isz;
+    }
     None
+}
+
+fn parse_quicktime_iso_date(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim().trim_matches('\0');
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        if (2000..=2100).contains(&dt.year()) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    for fmt in ["%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            if (2000..=2100).contains(&dt.year()) {
+                return Some(dt.with_timezone(&Utc));
+            }
+        }
+    }
+    parse_exif_date_string(s)
 }
 
 #[cfg(test)]
@@ -978,5 +1219,80 @@ mod tests {
         // Second group keeps canonical non-suffixed photo
         assert_eq!(audit.groups[1].keep, dec.join("IMG_001.JPG"));
         assert_eq!(audit.groups[1].duplicates, vec![dec.join("IMG_001_2.JPG")]);
+    }
+
+    #[test]
+    fn quicktime_creationdate_takes_priority_over_mvhd_and_works_on_staged_jmi_part() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join(".CLIP_TEST.MOV.0.jmi-part");
+
+        // Build a valid minimal QuickTime `moov` containing:
+        // - `mvhd` with year 2026-08-01
+        // - `meta` -> `keys` ("com.apple.quicktime.creationdate") + `ilst` ("2024-11-18T18:20:00+0800")
+        fn wrap_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // mvhd version 0: 4B ver/flags + 4B creation_time (2026-08-01 UTC) + 4B mod_time
+        let mvhd_unix: u64 = 1_785_542_400; // 2026-08-01
+        let mvhd_qt: u32 = (mvhd_unix + 2_082_844_800) as u32;
+        let mut mvhd_payload = vec![0u8; 12];
+        mvhd_payload[4..8].copy_from_slice(&mvhd_qt.to_be_bytes());
+        let mvhd = wrap_box(b"mvhd", &mvhd_payload);
+
+        // keys box: 4B ver/flags + 4B entry_count(1) + key atom ("mdta" + "com.apple.quicktime.creationdate")
+        let key_atom = wrap_box(b"mdta", b"com.apple.quicktime.creationdate");
+        let mut keys_payload = Vec::new();
+        keys_payload.extend_from_slice(&0u32.to_be_bytes());
+        keys_payload.extend_from_slice(&1u32.to_be_bytes());
+        keys_payload.extend_from_slice(&key_atom);
+        let keys = wrap_box(b"keys", &keys_payload);
+
+        // ilst box: entry key index 1 -> data box (4B type=1 utf8 + 4B locale=0 + date string)
+        let mut data_payload = Vec::new();
+        data_payload.extend_from_slice(&1u32.to_be_bytes());
+        data_payload.extend_from_slice(&0u32.to_be_bytes());
+        data_payload.extend_from_slice(b"2024-11-18T18:20:00+0800");
+        let data_box = wrap_box(b"data", &data_payload);
+        let ilst_item = wrap_box(&1u32.to_be_bytes(), &data_box);
+        let ilst = wrap_box(b"ilst", &ilst_item);
+
+        let mut meta_payload = Vec::new();
+        meta_payload.extend_from_slice(&keys);
+        meta_payload.extend_from_slice(&ilst);
+        let meta = wrap_box(b"meta", &meta_payload);
+
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&mvhd);
+        moov_payload.extend_from_slice(&meta);
+        let moov = wrap_box(b"moov", &moov_payload);
+        fs::write(&staged, &moov).unwrap();
+
+        let fallback = Utc::now();
+        let extracted = extract_media_date_for_name(&staged, "CLIP_TEST.MOV", fallback);
+        let local = extracted.with_timezone(&Local);
+        assert_eq!((local.year(), local.month(), local.day()), (2024, 11, 18));
+    }
+
+    #[test]
+    fn filename_date_fallback_parses_real_dates_and_ignores_sequence_numbers() {
+        let d1 = extract_filename_date("IMG_20251224_143012.jpg").unwrap();
+        assert_eq!((d1.with_timezone(&Local).year(), d1.with_timezone(&Local).month()), (2025, 12));
+
+        let d2 = extract_filename_date("Screenshot 2024-03-19 091200.png").unwrap();
+        assert_eq!((d2.with_timezone(&Local).year(), d2.with_timezone(&Local).month()), (2024, 3));
+
+        let d3 = extract_filename_date("WhatsApp Image 2025-07-04 at 18.22.11.jpeg").unwrap();
+        assert_eq!((d3.with_timezone(&Local).year(), d3.with_timezone(&Local).month()), (2025, 7));
+
+        // Plain iPhone sequence numbers & invalid dates must return None
+        assert!(extract_filename_date("IMG_4821.HEIC").is_none());
+        assert!(extract_filename_date("IMG_99991231.JPG").is_none());
+        assert!(extract_filename_date("CLIP_20251345.MOV").is_none());
+        assert!(extract_filename_date("123456789012.png").is_none());
     }
 }
