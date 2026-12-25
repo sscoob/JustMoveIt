@@ -137,6 +137,14 @@ fn main() {
         i += 1;
     }
 
+    // Prevent duplicate instances on the same data directory from colliding on WPD USB handles;
+    // if already open, restore & focus the existing window and exit cleanly.
+    let _instance_guard = match justmoveit::system::SingleInstanceGuard::acquire_or_focus(&data_dir)
+    {
+        Some(g) => g,
+        None => return,
+    };
+
     let initial_size = justmoveit::config::AppConfig::load(&data_dir).initial_window_size();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

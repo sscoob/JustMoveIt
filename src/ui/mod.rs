@@ -61,6 +61,7 @@ struct FolderPreview {
     expanded: bool,
     query: String,
     inspected: HashSet<String>,
+    sort_by_size: bool,
 }
 
 struct Toast {
@@ -712,6 +713,15 @@ impl JustMoveItApp {
                     self.scanning = true;
                     self.progress = None;
                     self.expand_summary_issues = false;
+                    if !summary.cancelled
+                        && summary.bytes_copied >= 4 * 1024 * 1024
+                        && summary.elapsed_secs >= 0.5
+                    {
+                        let measured = (summary.bytes_copied as f64 / summary.elapsed_secs)
+                            .clamp(1_000_000.0, 500_000_000.0);
+                        self.config.last_usb_speed_bps = Some(measured);
+                        self.save_config();
+                    }
                     self.last_summary = Some(summary);
                     self.archive_snap = None;
                     self.chrome.flash_if_unfocused();
@@ -1291,6 +1301,15 @@ impl JustMoveItApp {
                                 }
                                 if self.scan.sidecar_count > 0 {
                                     parts.push(format!("{} edits", self.scan.sidecar_count));
+                                }
+                                if self.scan.total_new_bytes >= 1024 * 1024 {
+                                    let speed_bps = self
+                                        .config
+                                        .last_usb_speed_bps
+                                        .unwrap_or(25.0 * 1024.0 * 1024.0);
+                                    let est_secs =
+                                        (self.scan.total_new_bytes as f64 / speed_bps).max(1.0);
+                                    parts.push(format!("~{} est.", format_duration(est_secs)));
                                 }
                                 ui.label(
                                     RichText::new(parts.join("  ·  "))
@@ -1984,14 +2003,8 @@ impl JustMoveItApp {
                 inset_panel(pal).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        // Crisp white quiet-zone frame around QR so iPhone Camera scans instantly in OLED dark mode
-                        Frame::new()
-                            .fill(Color32::WHITE)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::same(10))
-                            .show(ui, |ui| {
-                                qr::paint_qr(ui, &info.url, 150.0);
-                            });
+                        // Single crisp white quiet-zone QR card for instant iPhone Camera scanning
+                        qr::paint_qr(ui, &info.url, 166.0);
 
                         ui.add_space(16.0);
                         ui.vertical(|ui| {
@@ -2247,6 +2260,33 @@ impl JustMoveItApp {
                     }
                 });
             });
+
+            // One-click quick-pick chips for common Windows user media folders
+            if !self.pc_running {
+                let quick_dirs = common_user_folders();
+                if !quick_dirs.is_empty() {
+                    ui.add_space(8.0);
+                    let mut picked_quick: Option<PathBuf> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("QUICK PICK")
+                                .size(10.0)
+                                .strong()
+                                .color(pal.dim),
+                        );
+                        ui.add_space(4.0);
+                        for &(label, ref path) in quick_dirs {
+                            let active = self.pc_source_dir.as_ref() == Some(path);
+                            if filter_chip(ui, label, active, pal) {
+                                picked_quick = Some(path.clone());
+                            }
+                        }
+                    });
+                    if let Some(folder) = picked_quick {
+                        self.start_pc_scan(folder, ctx, true);
+                    }
+                }
+            }
 
             if let Some(src) = &self.pc_source_dir {
                 ui.add_space(10.0);
@@ -3510,32 +3550,46 @@ fn render_folder_plan_rows(
     pal: &Palette,
 ) {
     const PAGE: usize = 6;
-    if folders.len() > PAGE {
+    if folders.len() <= PAGE {
+        preview.query.clear();
+        preview.expanded = false;
+    }
+    if folders.len() > 1 {
         ui.horizontal(|ui| {
-            let response = ui.add(
-                TextEdit::singleline(&mut preview.query)
-                    .hint_text("Search folders by month, year or name")
-                    .desired_width(280.0),
-            );
-            if response.changed() {
-                preview.expanded = false;
-            }
-            if !preview.query.is_empty() {
-                if hardware_button(ui, "Clear", pal, 26.0) {
+            if folders.len() > PAGE {
+                let response = ui.add(
+                    TextEdit::singleline(&mut preview.query)
+                        .hint_text("Search folders by month, year or name")
+                        .desired_width(260.0),
+                );
+                if response.changed() {
+                    preview.expanded = false;
+                }
+                if !preview.query.is_empty() && hardware_button(ui, "Clear", pal, 25.0) {
                     preview.query.clear();
                     preview.expanded = false;
                 }
-                ui.label(
-                    RichText::new("Search only changes the preview.")
-                        .size(11.5)
-                        .color(pal.muted),
-                );
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if filter_chip(ui, "Largest First", preview.sort_by_size, pal) {
+                    preview.sort_by_size = true;
+                }
+                if filter_chip(ui, "Chronological", !preview.sort_by_size, pal) {
+                    preview.sort_by_size = false;
+                }
+            });
         });
         ui.add_space(4.0);
-    } else {
-        preview.query.clear();
-        preview.expanded = false;
+    }
+
+    let mut ordered: Vec<&FolderPlanEntry> = folders.iter().collect();
+    if preview.sort_by_size {
+        ordered.sort_by(|a, b| {
+            b.total_bytes.cmp(&a.total_bytes).then_with(|| {
+                crate::archive::natural_folder_sort_key(&a.relative_dir)
+                    .cmp(&crate::archive::natural_folder_sort_key(&b.relative_dir))
+            })
+        });
     }
 
     let max_bytes = folders
@@ -3546,7 +3600,7 @@ fn render_folder_plan_rows(
         .max(1);
     let query = preview.query.trim().to_lowercase();
     let mut count = 0;
-    for entry in folders {
+    for entry in ordered {
         if !query.is_empty() && !entry.relative_dir.to_lowercase().contains(&query) {
             continue;
         }
@@ -3984,6 +4038,11 @@ fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     }
 }
 
+fn common_user_folders() -> &'static [(&'static str, PathBuf)] {
+    static CACHED: std::sync::OnceLock<Vec<(&'static str, PathBuf)>> = std::sync::OnceLock::new();
+    CACHED.get_or_init(crate::system::known_user_media_folders)
+}
+
 fn open_folder_in_explorer(path: &Path) {
     if !path.is_dir() {
         return;
@@ -4192,6 +4251,7 @@ mod tests {
             query: " FEB ".into(),
             expanded: false,
             inspected: HashSet::new(),
+            sort_by_size: false,
         };
         let mut render = |folders: &[FolderPlanEntry]| {
             ctx.run(RawInput::default(), |ctx| {

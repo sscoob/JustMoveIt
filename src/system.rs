@@ -179,6 +179,178 @@ pub fn move_files_to_recycle_bin(_paths: &[std::path::PathBuf]) -> (usize, Vec<S
     )
 }
 
+/// RAII single-instance mutex guard scoped to `data_dir` so launching JustMoveIt twice from
+/// Windows Search focuses the running window instead of causing WPD `ERROR_BUSY` device conflicts.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// Tries to claim the single-instance lock for `data_dir`.
+    /// Returns `Some(guard)` if this process is the sole instance; returns `None` after restoring
+    /// and focusing the already-running JustMoveIt window.
+    #[cfg(windows)]
+    pub fn acquire_or_focus(data_dir: &Path) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let raw = std::fs::canonicalize(data_dir)
+            .unwrap_or_else(|_| data_dir.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        let canonical = raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&raw)
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        let digest = hex::encode(Sha256::digest(canonical.as_bytes()));
+        let mutex_name = format!("Local\\JustMoveIt_Instance_{}", &digest[..16]);
+        let wide: Vec<u16> = std::ffi::OsStr::new(&mutex_name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.ok()?;
+        let already_exists = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+        if already_exists {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            focus_existing_justmoveit_window();
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    #[cfg(not(windows))]
+    pub fn acquire_or_focus(_data_dir: &Path) -> Option<Self> {
+        Some(Self {})
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_justmoveit_window() {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    struct Target {
+        my_pid: u32,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut Target);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != state.my_pid && IsWindowVisible(hwnd).as_bool() {
+            let mut buf = [0u16; 64];
+            let len = GetWindowTextW(hwnd, &mut buf) as usize;
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len]);
+                if title == "JustMoveIt" || title.starts_with("JustMoveIt ·") {
+                    state.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut target = Target {
+        my_pid: std::process::id(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut target as *mut Target as isize));
+        if let Some(hwnd) = target.found {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Resolves the user's real Windows Known Folders (`Downloads`, `Pictures`, `Desktop`) via
+/// `SHGetKnownFolderPath` so OneDrive-redirected or custom-moved folders work reliably.
+#[cfg(windows)]
+pub fn known_user_media_folders() -> Vec<(&'static str, std::path::PathBuf)> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Pictures, SHGetKnownFolderPath,
+        KNOWN_FOLDER_FLAG,
+    };
+
+    let mut out = Vec::new();
+    let specs = [
+        ("Downloads", &FOLDERID_Downloads, "Downloads"),
+        ("Pictures", &FOLDERID_Pictures, "Pictures"),
+        ("Desktop", &FOLDERID_Desktop, "Desktop"),
+    ];
+    let profile = std::env::var("USERPROFILE").ok().map(std::path::PathBuf::from);
+
+    for (label, folder_id, fallback_sub) in specs {
+        let mut resolved: Option<std::path::PathBuf> = None;
+        unsafe {
+            if let Ok(pwstr) = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None) {
+                if !pwstr.is_null() {
+                    if let Ok(s) = pwstr.to_string() {
+                        let p = std::path::PathBuf::from(s);
+                        if p.is_dir() {
+                            resolved = Some(p);
+                        }
+                    }
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                }
+            }
+        }
+        if resolved.is_none() {
+            if let Some(root) = &profile {
+                let p = root.join(fallback_sub);
+                if p.is_dir() {
+                    resolved = Some(p);
+                }
+            }
+        }
+        if let Some(p) = resolved {
+            out.push((label, p));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn known_user_media_folders() -> Vec<(&'static str, std::path::PathBuf)> {
+    let Ok(home) = std::env::var("HOME") else {
+        return Vec::new();
+    };
+    let root = std::path::PathBuf::from(home);
+    [
+        ("Downloads", root.join("Downloads")),
+        ("Pictures", root.join("Pictures")),
+        ("Desktop", root.join("Desktop")),
+    ]
+    .into_iter()
+    .filter(|(_, p)| p.is_dir())
+    .collect()
+}
+
 /// Taskbar progress bar state for native Windows 11 taskbar integration (`ITaskbarList3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskbarProgress {
@@ -402,6 +574,41 @@ impl WindowsChrome {
                 };
                 let _ = FlashWindowEx(&info);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_guard_blocks_duplicate_same_dir_and_allows_distinct_dir() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+
+        let guard_a = SingleInstanceGuard::acquire_or_focus(dir_a.path());
+        assert!(guard_a.is_some());
+
+        // Second acquisition for the same directory must return None
+        let dup_a = SingleInstanceGuard::acquire_or_focus(dir_a.path());
+        assert!(dup_a.is_none());
+
+        // Distinct data_dir (e.g. isolated --data-dir smoke run) succeeds independently
+        let guard_b = SingleInstanceGuard::acquire_or_focus(dir_b.path());
+        assert!(guard_b.is_some());
+
+        // Releasing guard_a allows re-acquiring cleanly
+        drop(guard_a);
+        let reacquired = SingleInstanceGuard::acquire_or_focus(dir_a.path());
+        assert!(reacquired.is_some());
+    }
+
+    #[test]
+    fn known_user_media_folders_resolves_existing_directories() {
+        let folders = known_user_media_folders();
+        for (_, path) in &folders {
+            assert!(path.is_dir(), "expected directory: {}", path.display());
         }
     }
 }

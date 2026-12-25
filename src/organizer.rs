@@ -1,4 +1,4 @@
-use crate::archive::{extract_media_date, ArchiveIndex};
+use crate::archive::{extract_media_date, natural_folder_sort_key, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::engine::{
     build_sidecar_pair_map, effective_category_and_date, item_enabled, record_sample_file,
@@ -83,6 +83,7 @@ pub fn scan_local_folder_with_progress(
         &mut raw_entries,
         &mut bytes_found,
         true,
+        0,
         &mut top_done,
         top_entries,
         cancel,
@@ -177,7 +178,10 @@ pub fn scan_local_folder_with_progress(
         });
     }
 
-    let folders: Vec<FolderPlanEntry> = folder_map.into_values().collect();
+    let mut folders: Vec<FolderPlanEntry> = folder_map.into_values().collect();
+    folders.sort_by(|a, b| {
+        natural_folder_sort_key(&a.relative_dir).cmp(&natural_folder_sort_key(&b.relative_dir))
+    });
     plan.new_folders_count = folders.iter().filter(|f| f.will_create).count();
     plan.folder_plan = folders;
     Ok(plan)
@@ -191,6 +195,7 @@ fn walk_local_dir(
     out: &mut Vec<(PathBuf, DeviceItem)>,
     bytes_found: &mut u64,
     is_top: bool,
+    depth: usize,
     top_done: &mut usize,
     top_total: usize,
     cancel: &AtomicBool,
@@ -199,6 +204,9 @@ fn walk_local_dir(
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Scan cancelled by user".to_string());
+    }
+    if depth > 32 {
+        return Ok(());
     }
     if let Some(dest) = skip_dest {
         if fs::canonicalize(current).ok().as_deref() == Some(dest) {
@@ -228,13 +236,20 @@ fn walk_local_dir(
             }
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        // Use file_type() (lstat / reparse attributes) so symlinks & Windows NTFS junctions are NEVER followed.
+        let Ok(ft) = entry.file_type() else {
             if is_top {
                 *top_done += 1;
             }
             continue;
         };
-        if meta.is_dir() {
+        if ft.is_symlink() {
+            if is_top {
+                *top_done += 1;
+            }
+            continue;
+        }
+        if ft.is_dir() {
             walk_local_dir(
                 root,
                 &path,
@@ -242,13 +257,20 @@ fn walk_local_dir(
                 out,
                 bytes_found,
                 false,
+                depth + 1,
                 top_done,
                 top_total,
                 cancel,
                 last_emit,
                 on_progress,
             )?;
-        } else if meta.is_file() {
+        } else if ft.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                if is_top {
+                    *top_done += 1;
+                }
+                continue;
+            };
             let rel_folder = path
                 .parent()
                 .and_then(|p| p.strip_prefix(root).ok())

@@ -1,4 +1,4 @@
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
 use qrcode::{Color, QrCode};
 
 /// Renders a crisp vector QR code directly with egui::Painter (always high-contrast black on white quiet zone).
@@ -9,20 +9,14 @@ pub fn paint_qr(ui: &mut Ui, data: &str, size_px: f32) {
     };
 
     let width = code.width();
-    let quiet = 3usize;
+    let quiet = 4usize;
     let total_modules = width + quiet * 2;
 
     let (rect, _resp) = ui.allocate_exact_size(Vec2::splat(size_px), Sense::hover());
     let painter = ui.painter();
 
-    // Always draw crisp white background card with subtle border so iPhone Camera scans cleanly in dark or light mode
-    painter.rect_filled(rect, CornerRadius::same(12), Color32::WHITE);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(12),
-        Stroke::new(1.0_f32, Color32::from_gray(220)),
-        egui::StrokeKind::Inside,
-    );
+    // Single crisp pure-white quiet-zone card so iPhone Camera scans instantly in OLED dark or light mode
+    painter.rect_filled(rect, CornerRadius::same(14), Color32::WHITE);
 
     let cell = size_px / total_modules as f32;
     let dark = Color32::from_rgb(17, 17, 19);

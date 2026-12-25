@@ -79,6 +79,23 @@ pub fn parse_numbered_month_folder(name: &str) -> Option<(i32, i32, u32)> {
     Some((seq, year, month))
 }
 
+/// Natural chronological sort key for relative archive folder paths (e.g. `Photos\24_December, 2025`,
+/// `Photos\100_April, 2032`) so `100_` sorts AFTER `99_` instead of before `24_`.
+pub fn natural_folder_sort_key(rel_dir: &str) -> (String, u8, i32, i32, u32, String) {
+    let (prefix, leaf) = match rel_dir.rsplit_once(['\\', '/']) {
+        Some((p, l)) => (p.to_ascii_lowercase(), l),
+        None => (String::new(), rel_dir),
+    };
+    let leaf_lower = leaf.to_ascii_lowercase();
+    if let Some((seq, year, month)) = parse_numbered_month_folder(leaf) {
+        (prefix, 1, seq, year, month, leaf_lower)
+    } else if leaf_lower.starts_with("00_") {
+        (prefix, 0, 0, 0, 0, leaf_lower)
+    } else {
+        (prefix, 2, 0, 0, 0, leaf_lower)
+    }
+}
+
 /// Index of an archive root (e.g. `D:\iPhone Archive`) containing `Photos`, `Videos`, `Files`.
 /// Discovers existing numbered folders (including user-tagged ones like `11_November, 2024 (DONE)`)
 /// and infers the exact numbering anchor so new folders seamlessly continue the sequence.
@@ -1294,5 +1311,27 @@ mod tests {
         assert!(extract_filename_date("IMG_99991231.JPG").is_none());
         assert!(extract_filename_date("CLIP_20251345.MOV").is_none());
         assert!(extract_filename_date("123456789012.png").is_none());
+    }
+
+    #[test]
+    fn natural_folder_sort_orders_100_after_99_and_00_first() {
+        let mut names = vec![
+            "Photos\\100_April, 2032",
+            "Photos\\24_December, 2025",
+            "Photos\\03_March, 2024",
+            "Photos\\00_2023-11_November",
+            "Photos\\99_March, 2032",
+        ];
+        names.sort_by_key(|n| natural_folder_sort_key(n));
+        assert_eq!(
+            names,
+            vec![
+                "Photos\\00_2023-11_November",
+                "Photos\\03_March, 2024",
+                "Photos\\24_December, 2025",
+                "Photos\\99_March, 2032",
+                "Photos\\100_April, 2032",
+            ]
+        );
     }
 }

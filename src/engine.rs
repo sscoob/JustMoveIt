@@ -1,4 +1,4 @@
-use crate::archive::{extract_media_date_for_name, ArchiveIndex};
+use crate::archive::{extract_media_date_for_name, natural_folder_sort_key, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::device::DeviceBackend;
 use crate::manifest::{ManifestEntry, SyncManifest};
@@ -511,7 +511,10 @@ pub fn build_scan_result(
         (rank, i.created_at.timestamp(), i.name.clone())
     });
 
-    let folder_plan: Vec<FolderPlanEntry> = plan_map.into_values().collect();
+    let mut folder_plan: Vec<FolderPlanEntry> = plan_map.into_values().collect();
+    folder_plan.sort_by(|a, b| {
+        natural_folder_sort_key(&a.relative_dir).cmp(&natural_folder_sort_key(&b.relative_dir))
+    });
     res.new_folders_count = folder_plan.iter().filter(|f| f.will_create).count();
     res.folder_plan = folder_plan;
     res.items = items;

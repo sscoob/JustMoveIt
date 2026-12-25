@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub ui_version: u32,
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
+    /// Last measured sustained USB transfer throughput (bytes/sec) used for pre-transfer ETA estimates.
+    pub last_usb_speed_bps: Option<f64>,
 }
 
 impl Default for AppConfig {
@@ -45,6 +47,7 @@ impl Default for AppConfig {
             ui_version: 2,
             window_width: None,
             window_height: None,
+            last_usb_speed_bps: None,
         }
     }
 }
