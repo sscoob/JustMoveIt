@@ -24,11 +24,6 @@ impl FolderMockBackend {
         }
     }
 
-    pub fn with_name(mut self, name: impl Into<String>) -> Self {
-        self.device_name = name.into();
-        self
-    }
-
     pub fn with_locked(mut self, locked: bool) -> Self {
         self.simulate_locked = locked;
         self
@@ -149,6 +144,7 @@ impl DeviceBackend for FolderMockBackend {
             },
             storage_total_bytes: 128 * 1024 * 1024 * 1024,
             storage_free_bytes: 14 * 1024 * 1024 * 1024,
+            read_only: false,
         }])
     }
 

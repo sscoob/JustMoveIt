@@ -1,20 +1,31 @@
 use crate::archive::{extract_media_date_for_name, ArchiveIndex};
-use crate::engine::{resolve_unique_or_identical, DestResolution};
+use crate::engine::{
+    resolve_unique_or_identical, set_open_file_modified_time, DestResolution,
+    DISK_SPACE_BUFFER_BYTES,
+};
 use crate::manifest::SyncManifest;
 use crate::model::{sanitize_filename, ActivityRecord, FolderLayout, MediaKind};
+use crate::system::{detect_lan_adapters, LanAdapter};
 use chrono::{Datelike, Local, Utc};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+const MAX_ACTIVE_CONNS: usize = 12;
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_PIN_FAILS: u32 = 5;
+const PIN_LOCKOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct WifiDropTarget {
@@ -31,6 +42,8 @@ pub struct WifiDropInfo {
     pub token: String,
     pub port: u16,
     pub lan_ip_detected: bool,
+    pub active_ip: String,
+    pub adapters: Vec<LanAdapter>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,29 +61,132 @@ pub enum WifiEvent {
     Error(String),
 }
 
+#[derive(Default)]
+struct AuthRateLimiter {
+    per_ip: HashMap<IpAddr, (u32, Option<Instant>)>,
+    global_fails: u32,
+    global_lock_until: Option<Instant>,
+}
+
+impl AuthRateLimiter {
+    fn check_locked(&mut self, ip: IpAddr, now: Instant) -> Option<u64> {
+        if let Some(until) = self.global_lock_until {
+            if now < until {
+                return Some((until - now).as_secs().max(1));
+            }
+            self.global_lock_until = None;
+            self.global_fails = 0;
+        }
+        if let Some((fails, lock_opt)) = self.per_ip.get_mut(&ip) {
+            if let Some(until) = *lock_opt {
+                if now < until {
+                    return Some((until - now).as_secs().max(1));
+                }
+                *lock_opt = None;
+                *fails = 0;
+            }
+        }
+        None
+    }
+
+    fn record_failure(&mut self, ip: IpAddr, now: Instant) {
+        self.global_fails = self.global_fails.saturating_add(1);
+        if self.global_fails >= MAX_PIN_FAILS * 3 {
+            self.global_lock_until = Some(now + Duration::from_secs(PIN_LOCKOUT_SECS * 2));
+        }
+        let entry = self.per_ip.entry(ip).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_PIN_FAILS {
+            let mult = 1u64 << ((entry.0 - MAX_PIN_FAILS).min(3));
+            let secs = (PIN_LOCKOUT_SECS * mult).min(300);
+            entry.1 = Some(now + Duration::from_secs(secs));
+        }
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.per_ip.remove(&ip);
+        self.global_fails = 0;
+        self.global_lock_until = None;
+    }
+}
+
+struct CachedIndex {
+    key: (PathBuf, i32),
+    index: ArchiveIndex,
+    refreshed_at: Instant,
+}
+
+struct SharedState {
+    target: RwLock<WifiDropTarget>,
+    data_dir: PathBuf,
+    pin: String,
+    token: String,
+    active_conns: AtomicUsize,
+    reserved_bytes: AtomicU64,
+    rate_limiter: Mutex<AuthRateLimiter>,
+    archive_cache: Mutex<Option<CachedIndex>>,
+    tx: SyncSender<WifiEvent>,
+    repaint_ctx: Option<egui::Context>,
+}
+
+struct ConnGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SpaceReservationGuard<'a> {
+    reserved: &'a AtomicU64,
+    amount: u64,
+}
+
+impl Drop for SpaceReservationGuard<'_> {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.amount, Ordering::AcqRel);
+    }
+}
+
 pub struct WifiDropServer {
     pub info: WifiDropInfo,
     pub rx: Receiver<WifiEvent>,
-    target: Arc<RwLock<WifiDropTarget>>,
+    shared: Arc<SharedState>,
     stop: Arc<AtomicBool>,
+    wake_addr: SocketAddr,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WifiDropServer {
     pub fn update_target(&self, dest_dir: PathBuf, layout: FolderLayout, archive_start_year: i32) {
-        if let Ok(mut guard) = self.target.write() {
+        if let Ok(mut guard) = self.shared.target.write() {
             guard.dest_dir = dest_dir;
             guard.layout = layout;
             guard.archive_start_year = archive_start_year;
         }
+        if let Ok(mut cache) = self.shared.archive_cache.lock() {
+            *cache = None;
+        }
     }
 
     pub fn current_dest_dir(&self) -> PathBuf {
-        self.target
+        self.shared
+            .target
             .read()
             .map(|g| g.dest_dir.clone())
             .unwrap_or_default()
     }
+
+    /// Switches the advertised LAN IP & QR code URL (server already binds `0.0.0.0`, so no restart needed).
+    pub fn select_adapter_ip(&mut self, ip: &str) {
+        self.info.active_ip = ip.to_string();
+        self.info.short_url = format!("http://{}:{}", ip, self.info.port);
+        self.info.url = format!("{}/?t={}", self.info.short_url, self.info.token);
+        self.info.lan_ip_detected = ip != "127.0.0.1";
+    }
+
     pub fn start(
         dest_dir: PathBuf,
         data_dir: PathBuf,
@@ -99,26 +215,27 @@ impl WifiDropServer {
         repaint_ctx: Option<egui::Context>,
     ) -> Result<Self, String> {
         let listener = bind_listener(bind_ip, preferred_port)?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("Failed configuring Wi-Fi listener: {e}"))?;
-
-        let port = listener
+        let local_addr = listener
             .local_addr()
-            .map_err(|e| format!("Failed reading local address: {e}"))?
-            .port();
+            .map_err(|e| format!("Failed reading local address: {e}"))?;
+        let port = local_addr.port();
+        let wake_addr = SocketAddr::from(([127, 0, 0, 1], port));
 
-        let (lan_ip, lan_ip_detected) = if bind_ip == "127.0.0.1" {
-            ("127.0.0.1".to_string(), true)
-        } else if let Some(ip) = detect_lan_ip() {
-            (ip, true)
+        let (adapters, lan_ip, lan_ip_detected) = if bind_ip == "127.0.0.1" {
+            (Vec::new(), "127.0.0.1".to_string(), true)
         } else {
-            ("127.0.0.1".to_string(), false)
+            let list = detect_lan_adapters();
+            if let Some(best) = list.first() {
+                let ip = best.ip.clone();
+                (list, ip, true)
+            } else {
+                (list, "127.0.0.1".to_string(), false)
+            }
         };
 
         let mut rng = rand::thread_rng();
         let pin = format!("{:06}", rng.gen_range(100_000..=999_999u32));
-        let token_bytes: [u8; 8] = rng.gen();
+        let token_bytes: [u8; 16] = rng.gen();
         let token = hex::encode(token_bytes);
 
         let short_url = format!("http://{lan_ip}:{port}");
@@ -131,53 +248,67 @@ impl WifiDropServer {
             token: token.clone(),
             port,
             lan_ip_detected,
+            active_ip: lan_ip,
+            adapters,
         };
 
-        let (tx, rx) = mpsc::channel::<WifiEvent>();
-        let target = Arc::new(RwLock::new(WifiDropTarget {
-            dest_dir,
-            layout,
-            archive_start_year,
-        }));
-        let target_bg = Arc::clone(&target);
+        let (tx, rx) = mpsc::sync_channel::<WifiEvent>(256);
+        let shared = Arc::new(SharedState {
+            target: RwLock::new(WifiDropTarget {
+                dest_dir,
+                layout,
+                archive_start_year,
+            }),
+            data_dir,
+            pin,
+            token,
+            active_conns: AtomicUsize::new(0),
+            reserved_bytes: AtomicU64::new(0),
+            rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            archive_cache: Mutex::new(None),
+            tx,
+            repaint_ctx,
+        });
+        let shared_bg = Arc::clone(&shared);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
-            while !stop_bg.load(Ordering::Relaxed) {
+            loop {
                 match listener.accept() {
-                    Ok((stream, _addr)) => {
-                        let tx_c = tx.clone();
-                        let cur_target = target_bg
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_else(|e| e.into_inner().clone());
-                        let data_c = data_dir.clone();
-                        let pin_c = pin.clone();
-                        let tok_c = token.clone();
-                        let ctx_c = repaint_ctx.clone();
+                    Ok((mut stream, peer_addr)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let prev = shared_bg.active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_ACTIVE_CONNS {
+                            shared_bg.active_conns.fetch_sub(1, Ordering::AcqRel);
+                            send_response(
+                                &mut stream,
+                                503,
+                                "text/plain",
+                                b"Server busy, please retry.",
+                            );
+                            continue;
+                        }
+                        let st = Arc::clone(&shared_bg);
                         thread::spawn(move || {
-                            if let Err(e) = handle_client(
-                                stream,
-                                &cur_target.dest_dir,
-                                &data_c,
-                                cur_target.layout,
-                                cur_target.archive_start_year,
-                                &pin_c,
-                                &tok_c,
-                                &tx_c,
-                                ctx_c,
-                            ) {
-                                let _ = tx_c.send(WifiEvent::Error(e));
+                            let _guard = ConnGuard {
+                                counter: &st.active_conns,
+                            };
+                            if let Err(e) = handle_client(stream, peer_addr.ip(), &st) {
+                                let _ = st.tx.try_send(WifiEvent::Error(e));
                             }
                         });
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(60));
-                    }
                     Err(e) => {
-                        let _ = tx.send(WifiEvent::Error(format!("Wi-Fi accept error: {e}")));
-                        thread::sleep(Duration::from_millis(120));
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = shared_bg
+                            .tx
+                            .try_send(WifiEvent::Error(format!("Wi-Fi accept error: {e}")));
+                        thread::sleep(Duration::from_millis(150));
                     }
                 }
             }
@@ -186,14 +317,17 @@ impl WifiDropServer {
         Ok(Self {
             info,
             rx,
-            target,
+            shared,
             stop,
+            wake_addr,
             handle: Some(handle),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Unblock blocking accept() cleanly with zero idle polling
+        let _ = TcpStream::connect_timeout(&self.wake_addr, Duration::from_millis(200));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -223,29 +357,82 @@ fn bind_listener(bind_ip: &str, preferred_port: Option<u16>) -> Result<TcpListen
         .map_err(|e| format!("Could not bind local Wi-Fi drop port: {e}"))
 }
 
-fn detect_lan_ip() -> Option<String> {
-    if let Ok(ip) = local_ip_address::local_ip() {
-        if !ip.is_loopback() {
-            return Some(ip.to_string());
-        }
+/// Constant-time string comparison (prevents timing leaks on PIN / session token).
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    let len = ab.len().min(bb.len());
+    for i in 0..len {
+        diff |= (ab[i] ^ bb[i]) as usize;
     }
-    None
+    diff == 0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_client(
-    stream: TcpStream,
-    dest_dir: &Path,
-    data_dir: &Path,
-    layout: FolderLayout,
-    archive_start_year: i32,
-    pin: &str,
-    token: &str,
-    tx: &Sender<WifiEvent>,
-    repaint_ctx: Option<egui::Context>,
-) -> Result<(), String> {
+fn read_line_limited<R: BufRead>(reader: &mut R, limit: usize) -> Result<Option<String>, String> {
+    let mut buf = Vec::with_capacity(128);
+    let mut limited = reader.take((limit + 1) as u64);
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| format!("Failed reading request line: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > limit {
+        return Err("Request header line too large".to_string());
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn get_or_scan_archive_index(state: &SharedState, dest_dir: &Path, start_year: i32) -> ArchiveIndex {
+    if let Ok(mut guard) = state.archive_cache.lock() {
+        let now = Instant::now();
+        if let Some(cached) = guard.as_ref() {
+            if cached.key.0 == dest_dir
+                && cached.key.1 == start_year
+                && now.duration_since(cached.refreshed_at) < Duration::from_secs(30)
+            {
+                return cached.index.clone();
+            }
+        }
+        let scanned = ArchiveIndex::scan(dest_dir, start_year);
+        *guard = Some(CachedIndex {
+            key: (dest_dir.to_path_buf(), start_year),
+            index: scanned.clone(),
+            refreshed_at: now,
+        });
+        return scanned;
+    }
+    ArchiveIndex::scan(dest_dir, start_year)
+}
+
+fn origin_matches_host(headers: &HashMap<String, String>) -> bool {
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let lower = sfs.to_ascii_lowercase();
+        if lower == "cross-site" {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get("origin") {
+        let origin_host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or(origin)
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if let Some(host) = headers.get("host") {
+            if !origin_host.eq_ignore_ascii_case(host) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn handle_client(stream: TcpStream, peer_ip: IpAddr, state: &SharedState) -> Result<(), String> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut write_stream = stream
@@ -253,13 +440,10 @@ fn handle_client(
         .map_err(|e| format!("Failed cloning stream: {e}"))?;
     let mut reader = BufReader::with_capacity(64 * 1024, stream);
 
-    let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| format!("Failed reading request line: {e}"))?;
-    if n == 0 {
+    let header_started = Instant::now();
+    let Some(req_line) = read_line_limited(&mut reader, MAX_LINE_BYTES)? else {
         return Ok(());
-    }
+    };
 
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -267,20 +451,28 @@ fn handle_client(
         return Ok(());
     }
     let method = parts[0];
-    let target = parts[1];
+    let target_uri = parts[1];
 
     let mut headers = HashMap::<String, String>::new();
-    let mut header_bytes = 0usize;
+    let mut header_bytes = req_line.len();
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Failed reading headers: {e}"))?;
-        header_bytes += read;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        if header_started.elapsed() > HEADER_DEADLINE {
+            send_response(&mut write_stream, 408, "text/plain", b"Request Timeout");
+            return Ok(());
+        }
+        let line = match read_line_limited(&mut reader, MAX_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(_) => {
+                send_response(&mut write_stream, 431, "text/plain", b"Headers Too Large");
+                return Ok(());
+            }
+        };
+        header_bytes += line.len();
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        if header_bytes > 16 * 1024 {
+        if header_bytes > MAX_HEADER_BYTES {
             send_response(&mut write_stream, 431, "text/plain", b"Headers Too Large");
             return Ok(());
         }
@@ -289,37 +481,70 @@ fn handle_client(
         }
     }
 
-    if headers
+    let wants_continue = headers
         .get("expect")
         .map(|v| v.to_ascii_lowercase().contains("100-continue"))
-        .unwrap_or(false)
-    {
-        let _ = write_stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = write_stream.flush();
-    }
+        .unwrap_or(false);
 
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (path, query) = target_uri.split_once('?').unwrap_or((target_uri, ""));
 
     match (method, path) {
         ("GET", "/") => {
             let query_token = extract_query_param(query, "t").unwrap_or_default();
-            let authed = query_token == token;
-            let html = render_mobile_page(authed, if authed { token } else { "" });
-            send_response(&mut write_stream, 200, "text/html; charset=utf-8", html.as_bytes());
+            let authed = ct_eq(&query_token, &state.token);
+            let html = render_mobile_page(authed, if authed { &state.token } else { "" });
+            send_html_response(&mut write_stream, html.as_bytes());
         }
         ("POST", "/auth") => {
+            if !origin_matches_host(&headers) {
+                send_response(
+                    &mut write_stream,
+                    403,
+                    "application/json",
+                    br#"{"ok":false,"error":"Cross-site auth blocked"}"#,
+                );
+                return Ok(());
+            }
+            let now = Instant::now();
+            if let Ok(mut rl) = state.rate_limiter.lock() {
+                if let Some(wait_secs) = rl.check_locked(peer_ip, now) {
+                    let msg = format!(
+                        r#"{{"ok":false,"error":"Too many wrong PINs. Wait {wait_secs}s and try again."}}"#
+                    );
+                    send_response(&mut write_stream, 429, "application/json", msg.as_bytes());
+                    return Ok(());
+                }
+            }
             let content_len: usize = headers
                 .get("content-length")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
                 .min(256);
+            if wants_continue {
+                let _ = write_stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = write_stream.flush();
+            }
             let mut body = vec![0u8; content_len];
-            let _ = reader.read_exact(&mut body);
+            if content_len > 0 && reader.read_exact(&mut body).is_err() {
+                send_response(
+                    &mut write_stream,
+                    400,
+                    "application/json",
+                    br#"{"ok":false,"error":"Incomplete PIN payload"}"#,
+                );
+                return Ok(());
+            }
             let submitted = String::from_utf8_lossy(&body).trim().to_string();
-            if submitted == pin {
-                let json = format!(r#"{{"ok":true,"token":"{token}"}}"#);
+            if ct_eq(&submitted, &state.pin) {
+                if let Ok(mut rl) = state.rate_limiter.lock() {
+                    rl.record_success(peer_ip);
+                }
+                let json = format!(r#"{{"ok":true,"token":"{}"}}"#, state.token);
                 send_response(&mut write_stream, 200, "application/json", json.as_bytes());
             } else {
+                if let Ok(mut rl) = state.rate_limiter.lock() {
+                    rl.record_failure(peer_ip, Instant::now());
+                }
                 send_response(
                     &mut write_stream,
                     401,
@@ -330,7 +555,7 @@ fn handle_client(
         }
         ("POST", "/upload") => {
             let req_token = headers.get("x-token").map(String::as_str).unwrap_or("");
-            if req_token != token {
+            if !ct_eq(req_token, &state.token) {
                 send_response(
                     &mut write_stream,
                     401,
@@ -353,9 +578,26 @@ fn handle_client(
                 }
             };
 
-            // Refuse uploads that would fill the destination drive (keep 256 MB headroom)
+            let cur_target = state
+                .target
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|e| e.into_inner().clone());
+            let dest_dir = &cur_target.dest_dir;
+
+            // Reserve space atomically across concurrent uploads so parallel files can't race past 256 MB buffer
+            let prev_reserved = state
+                .reserved_bytes
+                .fetch_add(content_len, Ordering::AcqRel);
+            let _space_guard = SpaceReservationGuard {
+                reserved: &state.reserved_bytes,
+                amount: content_len,
+            };
             if let Some(free) = crate::system::free_disk_space_bytes(dest_dir) {
-                if content_len.saturating_add(256 * 1024 * 1024) > free {
+                let needed = prev_reserved
+                    .saturating_add(content_len)
+                    .saturating_add(DISK_SPACE_BUFFER_BYTES);
+                if needed > free {
                     send_response(
                         &mut write_stream,
                         507,
@@ -366,13 +608,24 @@ fn handle_client(
                 }
             }
 
+            // Only send 100-Continue AFTER auth, Content-Length, and free-space checks pass!
+            if wants_continue {
+                let _ = write_stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                let _ = write_stream.flush();
+            }
+
+            // Allow generous per-chunk read timeout once upload body begins
+            let _ = reader
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(45)));
+
             let raw_name = headers
                 .get("x-filename")
                 .map(|v| percent_decode_strict(v))
                 .unwrap_or_else(|| "iphone_file.bin".to_string());
             let safe_name = sanitize_filename(&raw_name);
 
-            // Stage on destination volume first so we can read EXIF/MP4 capture date before sorting!
+            // Stage on destination volume with a short unique filename so deep archive paths never hit MAX_PATH
             let staging = dest_dir.join(".jmi-staging");
             if let Err(e) = fs::create_dir_all(&staging) {
                 let msg = format!(
@@ -383,8 +636,8 @@ fn handle_client(
                 return Ok(());
             }
 
-            let rand_id: u32 = rand::thread_rng().gen();
-            let part_path = staging.join(format!(".{safe_name}.{rand_id}.jmi-part"));
+            let rand_id: u64 = rand::thread_rng().gen();
+            let part_path = staging.join(format!(".{rand_id:016x}.jmi-part"));
 
             let mut out = match File::create(&part_path) {
                 Ok(f) => f,
@@ -465,10 +718,12 @@ fn handle_client(
             let kind = MediaKind::classify(&safe_name);
             let category = kind.folder_name();
 
-            let (folder, rel_folder) = match layout {
+            let (folder, rel_folder) = match cur_target.layout {
                 FolderLayout::ArchiveTimeline => {
-                    let index = ArchiveIndex::scan(dest_dir, archive_start_year);
-                    let (f, r, _) = index.resolve_folder(dest_dir, category, local_dt.year(), local_dt.month());
+                    let index =
+                        get_or_scan_archive_index(state, dest_dir, cur_target.archive_start_year);
+                    let (f, r, _) =
+                        index.resolve_folder(dest_dir, category, local_dt.year(), local_dt.month());
                     (f, r)
                 }
                 FolderLayout::YearMonth => {
@@ -491,13 +746,18 @@ fn handle_client(
                 return Ok(());
             }
 
+            // Set modified timestamp on staged file before atomic rename
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&part_path) {
+                set_open_file_modified_time(&f, file_dt);
+            }
+
             let desired_path = folder.join(&safe_name);
             let mut duplicate = false;
             let mut final_path = desired_path.clone();
             let mut finalized = false;
             let mut last_err = String::new();
 
-            for _ in 0..5 {
+            for attempt in 0..5u64 {
                 match resolve_unique_or_identical(&desired_path, total_written, &sha) {
                     Ok(DestResolution::AlreadyIdentical(existing)) => {
                         let _ = fs::remove_file(&part_path);
@@ -508,18 +768,15 @@ fn handle_client(
                     }
                     Ok(DestResolution::WriteTo(target)) => match fs::rename(&part_path, &target) {
                         Ok(()) => {
-                            let secs = file_dt.timestamp().max(0) as u64;
-                            if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
-                                if let Ok(f) = fs::OpenOptions::new().write(true).open(&target) {
-                                    let _ = f.set_times(FileTimes::new().set_modified(sys_t));
-                                }
-                            }
                             final_path = target;
                             finalized = true;
                             break;
                         }
                         Err(e) => {
                             last_err = e.to_string();
+                            if attempt < 4 {
+                                thread::sleep(Duration::from_millis(50 * (attempt + 1)));
+                            }
                         }
                     },
                     Err(e) => {
@@ -542,7 +799,7 @@ fn handle_client(
 
             if !duplicate {
                 let _ = SyncManifest::append_activity(
-                    data_dir,
+                    &state.data_dir,
                     &ActivityRecord {
                         timestamp: now,
                         source: "iPhone (Wi-Fi Files)".to_string(),
@@ -562,7 +819,7 @@ fn handle_client(
                 .unwrap_or(&safe_name)
                 .to_string();
 
-            let _ = tx.send(WifiEvent::FileReceived(ReceivedFile {
+            let _ = state.tx.try_send(WifiEvent::FileReceived(ReceivedFile {
                 name: saved_name.clone(),
                 size: total_written,
                 saved_path: final_path,
@@ -570,7 +827,7 @@ fn handle_client(
                 received_at: now,
                 duplicate,
             }));
-            if let Some(ctx) = repaint_ctx {
+            if let Some(ctx) = &state.repaint_ctx {
                 ctx.request_repaint();
             }
 
@@ -591,19 +848,48 @@ fn handle_client(
     Ok(())
 }
 
+fn send_html_response(stream: &mut TcpStream, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Frame-Options: DENY\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
 fn send_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         411 => "Length Required",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         X-Frame-Options: DENY\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -615,14 +901,18 @@ fn extract_query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == key {
-                return Some(percent_decode(v));
+                return Some(percent_decode_inner(v, true));
             }
         }
     }
     None
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode_strict(input: &str) -> String {
+    percent_decode_inner(input, false)
+}
+
+fn percent_decode_inner(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -635,30 +925,10 @@ fn percent_decode(input: &str) -> String {
                     continue;
                 }
             }
-        } else if bytes[i] == b'+' {
+        } else if plus_as_space && bytes[i] == b'+' {
             out.push(b' ');
             i += 1;
             continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn percent_decode_strict(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
-            }
         }
         out.push(bytes[i]);
         i += 1;
@@ -698,7 +968,7 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
   button {{ cursor:pointer; touch-action:manipulation; font-weight:600; color:#fff; background:var(--accent); }}
   button:active {{ opacity:.88; }}
   button:disabled {{ background:var(--well); color:var(--muted); }}
-  #cancelBtn {{ width:auto; min-width:96px; padding:0 18px; background:var(--well); border:1px solid var(--rim); color:#f3f4f6; }}
+  #cancelBtn,#retryBtn {{ width:auto; min-width:96px; padding:0 18px; background:var(--well); border:1px solid var(--rim); color:#f3f4f6; }}
   :focus-visible {{ outline:2px solid var(--accent); outline-offset:3px; }}
   #pinInput {{ color:white; background:var(--well); text-align:center; font-size:24px; letter-spacing:.28em; border:1px solid var(--rim); margin-bottom:12px; }}
   #totals {{ margin-top:20px; font-size:19px; font-weight:600; letter-spacing:-.015em; }}
@@ -730,6 +1000,7 @@ fn render_mobile_page(authed: bool, token: &str) -> String {
       <div class="actions">
         <button id="pickBtn">Choose files</button>
         <button id="cancelBtn" type="button" hidden>Cancel</button>
+        <button id="retryBtn" type="button" hidden>Retry failed</button>
       </div>
       <div id="totals"></div>
       <p id="status" role="status"></p>
@@ -744,18 +1015,25 @@ const byId = id => document.getElementById(id);
 const pinBox = byId('pinBox');
 const pickBtn = byId('pickBtn');
 const cancelBtn = byId('cancelBtn');
+const retryBtn = byId('retryBtn');
 const fileInput = byId('fileInput');
 const list = byId('list');
 const statusEl = byId('status');
 const card = byId('card');
 let activeXhr = null;
 let stopRequested = false;
+let failedQueue = [];
 
 function showDrop() {{
   pinBox.hidden = true;
   byId('dropBox').hidden = false;
 }}
-if (authed && token) showDrop();
+if (authed && token) {{
+  showDrop();
+  if (history.replaceState && location.search.includes('t=')) {{
+    history.replaceState(null, '', '/');
+  }}
+}}
 
 pinBox.onsubmit = async event => {{
   event.preventDefault();
@@ -794,6 +1072,10 @@ cancelBtn.onclick = () => {{
   if (activeXhr) activeXhr.abort();
 }};
 
+retryBtn.onclick = () => {{
+  if (failedQueue.length) handleFiles(failedQueue.slice());
+}};
+
 pickBtn.onclick = () => fileInput.click();
 fileInput.onchange = () => handleFiles(Array.from(fileInput.files || []));
 
@@ -812,7 +1094,9 @@ async function handleFiles(files) {{
   if (!files.length || pickBtn.disabled) return;
   pickBtn.disabled = true;
   cancelBtn.hidden = false;
+  retryBtn.hidden = true;
   stopRequested = false;
+  failedQueue = [];
   list.replaceChildren();
   const total = files.reduce((sum, file) => sum + file.size, 0);
   byId('totals').textContent = files.length + (files.length === 1 ? ' file' : ' files') + ' · ' + formatSize(total);
@@ -820,7 +1104,10 @@ async function handleFiles(files) {{
   let saved = 0;
   let processed = 0;
   for (const [i, file] of files.entries()) {{
-    if (stopRequested) break;
+    if (stopRequested) {{
+      failedQueue.push(...files.slice(i));
+      break;
+    }}
     processed = i + 1;
     pickBtn.textContent = 'Sending ' + processed + ' of ' + files.length;
     statusEl.textContent = saved + ' saved · ' + (i - saved) + ' failed';
@@ -858,10 +1145,12 @@ async function handleFiles(files) {{
     }} catch (error) {{
       row.classList.add('err');
       result.textContent = error.message || 'Upload failed';
+      failedQueue.push(file);
     }}
   }}
   activeXhr = null;
   cancelBtn.hidden = true;
+  retryBtn.hidden = failedQueue.length === 0;
   const failed = processed - saved;
   statusEl.className = (failed || stopRequested) ? 'err' : '';
   statusEl.textContent = stopRequested
@@ -877,6 +1166,7 @@ function uploadOne(file, onPct) {{
     const xhr = new XMLHttpRequest();
     activeXhr = xhr;
     xhr.open('POST', '/upload');
+    xhr.timeout = 300000;
     xhr.setRequestHeader('X-Token', token);
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
     xhr.upload.onprogress = e => {{
@@ -891,6 +1181,7 @@ function uploadOne(file, onPct) {{
         reject(new Error('HTTP ' + xhr.status));
       }}
     }};
+    xhr.ontimeout = () => reject(new Error('Upload timed out — check Wi-Fi'));
     xhr.onerror = () => reject(new Error('Network error'));
     xhr.onabort = () => reject(new Error('Upload cancelled'));
     xhr.send(file);
@@ -917,5 +1208,23 @@ mod tests {
         let encoded = json_str("line1\r\n\"quoted\"\\path");
         let decoded: String = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, "line1\r\n\"quoted\"\\path");
+    }
+
+    #[test]
+    fn constant_time_compare_and_pin_lockout_work() {
+        assert!(ct_eq("123456", "123456"));
+        assert!(!ct_eq("123456", "123457"));
+        assert!(!ct_eq("123456", "12345"));
+
+        let mut rl = AuthRateLimiter::default();
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        let now = Instant::now();
+        for _ in 0..MAX_PIN_FAILS {
+            assert!(rl.check_locked(ip, now).is_none());
+            rl.record_failure(ip, now);
+        }
+        assert!(rl.check_locked(ip, now).is_some());
+        rl.record_success(ip);
+        assert!(rl.check_locked(ip, now).is_none());
     }
 }

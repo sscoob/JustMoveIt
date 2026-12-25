@@ -25,7 +25,7 @@ fn main() {
         res.set("LegalCopyright", "JustMoveIt");
         res.set_manifest(
             r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="JustMoveIt.App" type="win32"/>
+  <assemblyIdentity version="2.1.0.0" processorArchitecture="*" name="JustMoveIt.App" type="win32"/>
   <description>JustMoveIt - One-Click iPhone Sync and Backup</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

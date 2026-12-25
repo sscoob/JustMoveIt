@@ -286,6 +286,7 @@ pub struct DeviceInfo {
     pub state: DeviceState,
     pub storage_total_bytes: u64,
     pub storage_free_bytes: u64,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +337,7 @@ pub struct ScanResult {
     pub new_folders_count: usize,
     pub dest_free_bytes: Option<u64>,
     pub inferred_start_year: i32,
+    pub zero_byte_count: usize,
     pub warning: Option<String>,
 }
 
@@ -372,6 +374,8 @@ pub struct TransferSummary {
     pub elapsed_secs: f64,
     pub peak_bytes_per_sec: f64,
     pub created_folder_names: Vec<String>,
+    pub transcode_detected: bool,
+    pub slow_transfer: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,14 +490,27 @@ pub fn sanitize_filename(raw: &str) -> String {
         clean = format!("_{clean}");
     }
 
-    if clean.len() > 200 {
+    if clean.encode_utf16().count() > 200 {
+        fn take_utf16(s: &str, max_units: usize) -> String {
+            let mut out = String::new();
+            let mut units = 0usize;
+            for ch in s.chars() {
+                let len = ch.len_utf16();
+                if units + len > max_units {
+                    break;
+                }
+                out.push(ch);
+                units += len;
+            }
+            out
+        }
         if let Some((stem, ext)) = clean.rsplit_once('.') {
-            let max_stem = 190usize.saturating_sub(ext.len().min(20));
-            let truncated: String = stem.chars().take(max_stem).collect();
-            let short_ext: String = ext.chars().take(20).collect();
+            let short_ext = take_utf16(ext, 20);
+            let max_stem = 199usize.saturating_sub(short_ext.encode_utf16().count());
+            let truncated = take_utf16(stem, max_stem);
             clean = format!("{truncated}.{short_ext}");
         } else {
-            clean = clean.chars().take(200).collect();
+            clean = take_utf16(&clean, 200);
         }
     }
 

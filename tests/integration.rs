@@ -1136,3 +1136,171 @@ fn wifi_drop_reads_quicktime_date_and_filename_date_from_staged_jmi_part() {
 
     srv.stop();
 }
+
+#[test]
+fn zero_byte_file_is_never_auto_deleted_in_move_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = tmp.path().join("iphone");
+    let dest = tmp.path().join("archive");
+    let data = tmp.path().join("appdata");
+
+    write_bytes(&phone.join("DCIM/100APPLE/STUB_EMPTY.HEIC"), b"");
+    write_bytes(&phone.join("DCIM/100APPLE/REAL_OK.JPG"), b"real-photo-bytes");
+
+    let cfg = AppConfig {
+        destination_dir: dest.clone(),
+        mode: TransferMode::MoveAndFreeSpace,
+        folder_layout: FolderLayout::ByType,
+        sound_on_complete: false,
+        ..Default::default()
+    };
+
+    let mut backend = FolderMockBackend::new(phone.clone());
+    let mut manifest = SyncManifest::load(&data);
+    let devices = backend.list_devices().unwrap();
+    let cancel = AtomicBool::new(false);
+    let (dev, items) = backend
+        .scan_device(&devices[0].id, &cancel, &mut |_| {})
+        .unwrap();
+    let scan = build_scan_result(devices, Some(dev.clone()), items, &cfg, &manifest);
+    assert_eq!(scan.zero_byte_count, 1);
+
+    let summary = execute_transfer(&mut backend, &dev, &scan.new_items, &cfg, &mut manifest, &cancel, |_| {});
+    assert_eq!(summary.deleted_count, 1);
+    assert_eq!(summary.delete_failed_count, 1);
+    // Real photo moved & deleted; 0-byte file KEPT safely on iPhone!
+    assert!(!phone.join("DCIM/100APPLE/REAL_OK.JPG").exists());
+    assert!(phone.join("DCIM/100APPLE/STUB_EMPTY.HEIC").exists());
+    assert!(summary.issues.iter().any(|i| i.contains("0-byte")));
+}
+
+#[test]
+fn verify_archive_entries_detects_intact_missing_and_changed() {
+    use justmoveit::manifest::{verify_archive_entries, ManifestEntry};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let intact = tmp.path().join("ok.jpg");
+    let modified = tmp.path().join("tampered.jpg");
+    let missing = tmp.path().join("gone.jpg");
+    fs::write(&intact, b"hello-world").unwrap();
+    fs::write(&modified, b"original-11").unwrap();
+
+    let (_, ok_sha) = sha256_file(&intact).unwrap();
+    let (_, orig_mod_sha) = sha256_file(&modified).unwrap();
+    // Tamper with `modified` keeping exact same byte length (11 bytes!) so only full SHA-256 catches it
+    fs::write(&modified, b"TAMPERED-11").unwrap();
+
+    let entries = vec![
+        ManifestEntry {
+            device_id: "d".into(),
+            persistent_id: "1".into(),
+            name: "ok.jpg".into(),
+            size: 11,
+            created_ts: 1700000000,
+            sha256: ok_sha,
+            dest_path: intact.to_string_lossy().to_string(),
+            deleted_from_device: true,
+            synced_at: chrono::Utc::now(),
+        },
+        ManifestEntry {
+            device_id: "d".into(),
+            persistent_id: "2".into(),
+            name: "tampered.jpg".into(),
+            size: 11,
+            created_ts: 1700000000,
+            sha256: orig_mod_sha,
+            dest_path: modified.to_string_lossy().to_string(),
+            deleted_from_device: true,
+            synced_at: chrono::Utc::now(),
+        },
+        ManifestEntry {
+            device_id: "d".into(),
+            persistent_id: "3".into(),
+            name: "gone.jpg".into(),
+            size: 11,
+            created_ts: 1700000000,
+            sha256: "abc".into(),
+            dest_path: missing.to_string_lossy().to_string(),
+            deleted_from_device: true,
+            synced_at: chrono::Utc::now(),
+        },
+    ];
+
+    let cancel = AtomicBool::new(false);
+    let fast = verify_archive_entries(&entries, false, &cancel, &mut |_| {});
+    assert_eq!(fast.intact_count, 2);
+    assert_eq!(fast.missing_count, 1);
+    assert_eq!(fast.changed_count, 0);
+
+    let deep = verify_archive_entries(&entries, true, &cancel, &mut |_| {});
+    assert_eq!(deep.intact_count, 1);
+    assert_eq!(deep.missing_count, 1);
+    assert_eq!(deep.changed_count, 1);
+}
+
+#[test]
+fn wifi_drop_blocks_pin_brute_force_and_unauthed_100_continue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("archive");
+    let data = tmp.path().join("appdata");
+
+    let mut srv = WifiDropServer::start_on_addr(
+        "127.0.0.1",
+        Some(0),
+        dest,
+        data,
+        FolderLayout::ByType,
+        2024,
+        None,
+    )
+    .unwrap();
+    let port = srv.info.port;
+
+    let send_http = |req: &[u8]| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // Unauthenticated Expect: 100-continue MUST get 401 directly (NEVER 100 Continue!)
+    let unauthed = send_http(
+        b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n",
+    );
+    assert!(unauthed.starts_with("HTTP/1.1 401"), "got: {unauthed}");
+    assert!(!unauthed.contains("100 Continue"));
+
+    // 5 wrong PINs trigger 429 lockout on the 6th attempt
+    for _ in 0..5 {
+        let r = send_http(b"POST /auth HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 6\r\n\r\n000000");
+        assert!(r.starts_with("HTTP/1.1 401"), "got: {r}");
+    }
+    let locked = send_http(b"POST /auth HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 6\r\n\r\n000000");
+    assert!(locked.starts_with("HTTP/1.1 429"), "expected 429 lockout, got: {locked}");
+
+    srv.stop();
+}
+
+#[test]
+fn pre_start_year_00_folder_is_reused_and_included_in_snapshot() {
+    use justmoveit::archive::{scan_archive_snapshot, ArchiveIndex};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let old_dir = tmp.path().join("Photos/00_2023-11_November (DONE)");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::write(old_dir.join("OLD_2023.JPG"), vec![1u8; 4096]).unwrap();
+
+    let idx = ArchiveIndex::scan(tmp.path(), 2024);
+    assert_eq!(idx.inferred_start_year(), 2024);
+    assert_eq!(
+        idx.folder_name_for("Photos", 2023, 11),
+        ("00_2023-11_November (DONE)".to_string(), false)
+    );
+
+    let snap = scan_archive_snapshot(tmp.path());
+    assert_eq!(snap.months.len(), 1);
+    assert_eq!(snap.months[0].short_label, "Nov '23");
+    assert_eq!(snap.total_files, 1);
+}

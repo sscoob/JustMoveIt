@@ -27,10 +27,6 @@ pub fn start_menu_shortcut_path() -> PathBuf {
         .join("JustMoveIt.lnk")
 }
 
-pub fn is_installed() -> bool {
-    installed_exe_path().exists() && start_menu_shortcut_path().exists()
-}
-
 #[cfg(windows)]
 pub fn install_current_exe() -> Result<String, String> {
     let current = std::env::current_exe()
@@ -41,7 +37,10 @@ pub fn install_current_exe() -> Result<String, String> {
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Failed creating install folder {}: {e}", target_dir.display()))?;
 
-    let same_path = fs::canonicalize(&current).ok() == fs::canonicalize(&target_exe).ok();
+    let same_path = matches!(
+        (fs::canonicalize(&current).ok(), fs::canonicalize(&target_exe).ok()),
+        (Some(a), Some(b)) if a == b
+    );
     if !same_path {
         fs::copy(&current, &target_exe).map_err(|e| {
             format!(
@@ -64,40 +63,57 @@ pub fn install_current_exe() -> Result<String, String> {
 
 #[cfg(windows)]
 pub fn uninstall_app() -> Result<String, String> {
+    let mut warnings = Vec::new();
     let shortcut = start_menu_shortcut_path();
     if shortcut.exists() {
-        let _ = fs::remove_file(&shortcut);
+        if let Err(e) = fs::remove_file(&shortcut) {
+            warnings.push(format!("Could not remove Start Menu shortcut: {e}"));
+        }
     }
     remove_uninstall_entry();
 
     let dir = install_dir();
     let exe = installed_exe_path();
     let current = std::env::current_exe().ok();
-    let running_from_install = current
-        .as_deref()
-        .and_then(|c| fs::canonicalize(c).ok())
-        == fs::canonicalize(&exe).ok();
+    let running_from_install = matches!(
+        (
+            current.as_deref().and_then(|c| fs::canonicalize(c).ok()),
+            fs::canonicalize(&exe).ok(),
+        ),
+        (Some(a), Some(b)) if a == b
+    );
 
     if running_from_install {
-        // Schedule deletion of install dir right after process exits
-        let _ = std::process::Command::new("cmd")
+        // Wait cleanly for this exact PID to exit, then remove install folder (zero cmd.exe injection)
+        let pid = std::process::id();
+        let dir_escaped = dir.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 250; \
+             Remove-Item -LiteralPath '{dir_escaped}' -Recurse -Force -ErrorAction SilentlyContinue"
+        );
+        let encoded = crate::system::encode_powershell_command(&script);
+        if let Err(e) = std::process::Command::new("powershell.exe")
             .args([
-                "/C",
-                "ping",
-                "127.0.0.1",
-                "-n",
-                "2",
-                ">",
-                "NUL",
-                "&",
-                "rmdir",
-                "/S",
-                "/Q",
-                &dir.to_string_lossy(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
+                &encoded,
             ])
-            .spawn();
+            .spawn()
+        {
+            warnings.push(format!("Could not schedule self-cleanup: {e}"));
+        }
     } else if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            warnings.push(format!("Could not remove install folder {}: {e}", dir.display()));
+        }
+    }
+
+    if !warnings.is_empty() {
+        return Err(warnings.join("; "));
     }
 
     Ok("Uninstalled JustMoveIt and removed Start Menu shortcut.".to_string())
@@ -202,11 +218,15 @@ fn register_uninstall_entry(exe_path: &Path) -> Result<(), String> {
             return Err(format!("Failed opening uninstall registry key: {:?}", status));
         }
 
-        let set_sz = |name: &str, value: &str| {
+        let set_sz = |name: &str, value: &str| -> Result<(), String> {
             let n = to_wide(name);
             let v = to_wide(value);
             let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-            let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), 0, REG_SZ, Some(bytes));
+            let st = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), 0, REG_SZ, Some(bytes));
+            if st.is_err() {
+                return Err(format!("Failed writing registry value {name}: {st:?}"));
+            }
+            Ok(())
         };
 
         let exe_str = exe_path.to_string_lossy().to_string();
@@ -217,21 +237,28 @@ fn register_uninstall_entry(exe_path: &Path) -> Result<(), String> {
             .to_string();
         let uninstall_cmd = format!(r#""{exe_str}" --uninstall"#);
 
-        set_sz("DisplayName", APP_NAME);
-        set_sz("DisplayVersion", APP_VERSION);
-        set_sz("Publisher", "JustMoveIt");
-        set_sz("DisplayIcon", &exe_str);
-        set_sz("InstallLocation", &install_loc);
-        set_sz("UninstallString", &uninstall_cmd);
+        let reg_res = (|| -> Result<(), String> {
+            set_sz("DisplayName", APP_NAME)?;
+            set_sz("DisplayVersion", APP_VERSION)?;
+            set_sz("Publisher", "JustMoveIt")?;
+            set_sz("DisplayIcon", &exe_str)?;
+            set_sz("InstallLocation", &install_loc)?;
+            set_sz("UninstallString", &uninstall_cmd)?;
 
-        let one: u32 = 1;
-        let one_bytes = one.to_le_bytes();
-        for flag in ["NoModify", "NoRepair"] {
-            let n = to_wide(flag);
-            let _ = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), 0, REG_DWORD, Some(&one_bytes));
-        }
+            let one: u32 = 1;
+            let one_bytes = one.to_le_bytes();
+            for flag in ["NoModify", "NoRepair"] {
+                let n = to_wide(flag);
+                let st = RegSetValueExW(hkey, PCWSTR(n.as_ptr()), 0, REG_DWORD, Some(&one_bytes));
+                if st.is_err() {
+                    return Err(format!("Failed writing registry flag {flag}: {st:?}"));
+                }
+            }
+            Ok(())
+        })();
 
         let _ = RegCloseKey(hkey);
+        reg_res?;
     }
     Ok(())
 }

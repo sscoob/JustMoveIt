@@ -164,11 +164,15 @@ impl SyncManifest {
         Ok(())
     }
 
-    /// Flushes any buffered manifest writes to disk (called before delete batches and at transfer end).
+    /// Flushes any buffered manifest writes durably to storage (`sync_data`)
+    /// before deleting anything permanently from an iPhone.
     pub fn flush(&mut self) -> Result<(), String> {
         if let Some(w) = &mut self.manifest_writer {
             w.flush()
                 .map_err(|e| format!("Failed to flush manifest: {e}"))?;
+            w.get_ref()
+                .sync_data()
+                .map_err(|e| format!("Failed to sync manifest to disk: {e}"))?;
             self.unflushed_writes = 0;
         }
         Ok(())
@@ -178,12 +182,12 @@ impl SyncManifest {
     pub fn close_writer(&mut self) {
         if let Some(mut w) = self.manifest_writer.take() {
             let _ = w.flush();
+            let _ = w.get_ref().sync_data();
         }
         self.unflushed_writes = 0;
     }
 
-    pub fn append_activity(data_dir: &Path, record: &ActivityRecord) -> Result<(), String> {
-        let activity_path = data_dir.join("activity.jsonl");
+    fn append_activity_to_path(activity_path: &Path, record: &ActivityRecord) -> Result<(), String> {
         if let Some(parent) = activity_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create activity directory: {e}"))?;
@@ -193,7 +197,7 @@ impl SyncManifest {
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&activity_path)
+            .open(activity_path)
             .map_err(|e| format!("Failed to open activity log: {e}"))?;
         writeln!(f, "{line}").map_err(|e| format!("Failed to write activity log: {e}"))?;
         f.flush()
@@ -201,21 +205,12 @@ impl SyncManifest {
         Ok(())
     }
 
+    pub fn append_activity(data_dir: &Path, record: &ActivityRecord) -> Result<(), String> {
+        Self::append_activity_to_path(&data_dir.join("activity.jsonl"), record)
+    }
+
     pub fn record_activity(&mut self, record: ActivityRecord) -> Result<(), String> {
-        if let Some(parent) = self.activity_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create activity directory: {e}"))?;
-        }
-        let line = serde_json::to_string(&record)
-            .map_err(|e| format!("Failed to encode activity record: {e}"))?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.activity_path)
-            .map_err(|e| format!("Failed to open activity log: {e}"))?;
-        writeln!(f, "{line}").map_err(|e| format!("Failed to write activity log: {e}"))?;
-        f.flush()
-            .map_err(|e| format!("Failed to flush activity log: {e}"))?;
+        Self::append_activity_to_path(&self.activity_path, &record)?;
         self.activities.push(record);
         Ok(())
     }
@@ -258,10 +253,31 @@ impl SyncManifest {
         let f = bw
             .into_inner()
             .map_err(|e| format!("Failed finalizing compacted manifest: {}", e.error()))?;
-        let _ = f.sync_all();
+        if let Err(e) = f.sync_all() {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed syncing compacted manifest: {e}"));
+        }
         drop(f);
-        fs::rename(&tmp_path, &self.manifest_path)
-            .map_err(|e| format!("Failed replacing manifest: {e}"))?;
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match fs::rename(&tmp_path, &self.manifest_path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Failed replacing manifest: {e}"));
+        }
 
         let after = entries.len();
         self.raw_line_count = after;
@@ -298,6 +314,113 @@ impl SyncManifest {
     pub fn total_lifetime_freed_bytes(&self) -> u64 {
         self.activities.iter().map(|a| a.bytes_freed).sum()
     }
+
+    pub fn entries(&self) -> Vec<ManifestEntry> {
+        self.by_fingerprint.values().cloned().collect()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveVerifyProgress {
+    pub checked: usize,
+    pub total: usize,
+    pub current_file: String,
+    pub full_sha256: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveVerifyResult {
+    pub total_checked: usize,
+    pub intact_count: usize,
+    pub missing_count: usize,
+    pub changed_count: usize,
+    pub full_sha256: bool,
+    pub cancelled: bool,
+    pub missing_samples: Vec<String>,
+    pub changed_samples: Vec<String>,
+}
+
+/// Re-verifies every unique file recorded in `manifest.jsonl` on disk.
+/// Fast mode checks existence + byte size; `full_sha256 = true` runs full SHA-256 readback.
+pub fn verify_archive_entries(
+    entries: &[ManifestEntry],
+    full_sha256: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &mut dyn FnMut(ArchiveVerifyProgress),
+) -> ArchiveVerifyResult {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let mut res = ArchiveVerifyResult {
+        full_sha256,
+        ..ArchiveVerifyResult::default()
+    };
+    let total = entries.len();
+    let mut io_buf = if full_sha256 {
+        vec![0u8; 1024 * 1024]
+    } else {
+        Vec::new()
+    };
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            res.cancelled = true;
+            return res;
+        }
+        let path = Path::new(&entry.dest_path);
+        match fs::metadata(path) {
+            Err(_) => {
+                res.missing_count += 1;
+                if res.missing_samples.len() < 12 {
+                    res.missing_samples.push(entry.dest_path.clone());
+                }
+            }
+            Ok(meta) => {
+                if meta.len() != entry.size {
+                    res.changed_count += 1;
+                    if res.changed_samples.len() < 12 {
+                        res.changed_samples.push(format!(
+                            "{} (expected {} B, got {} B)",
+                            entry.dest_path,
+                            entry.size,
+                            meta.len()
+                        ));
+                    }
+                } else if full_sha256 && !entry.sha256.is_empty() {
+                    match crate::engine::sha256_file_with_buf_cancel(path, &mut io_buf, cancel) {
+                        Ok((sz, sha)) if sz == entry.size && sha == entry.sha256 => {
+                            res.intact_count += 1;
+                        }
+                        Err(e) if e == "Cancelled by user" => {
+                            res.cancelled = true;
+                            return res;
+                        }
+                        Ok(_) | Err(_) => {
+                            res.changed_count += 1;
+                            if res.changed_samples.len() < 12 {
+                                res.changed_samples
+                                    .push(format!("{} (SHA-256 mismatch)", entry.dest_path));
+                            }
+                        }
+                    }
+                } else {
+                    res.intact_count += 1;
+                }
+            }
+        }
+        res.total_checked = idx + 1;
+        if last_emit.elapsed() >= Duration::from_millis(60) || idx + 1 == total {
+            last_emit = Instant::now();
+            on_progress(ArchiveVerifyProgress {
+                checked: idx + 1,
+                total,
+                current_file: entry.name.clone(),
+                full_sha256,
+            });
+        }
+    }
+    res
 }
 
 impl Drop for SyncManifest {

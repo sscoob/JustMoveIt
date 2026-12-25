@@ -1,23 +1,24 @@
 use crate::archive::{extract_media_date, natural_folder_sort_key, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::engine::{
-    build_sidecar_pair_map, effective_category_and_date, item_enabled, record_sample_file,
-    resolve_item_destination, resolve_unique_or_identical_with_buf, sha256_file_with_buf,
-    DestResolution, SpeedMeter,
+    build_sidecar_pair_map, effective_category_and_date, item_enabled, record_folder_plan_entry,
+    resolve_item_destination, resolve_unique_or_identical_with_buf, set_file_modified_time,
+    set_open_file_modified_time, sha256_file_with_buf_cancel, DestResolution, SpeedMeter,
+    DISK_SPACE_BUFFER_BYTES,
 };
 use crate::manifest::SyncManifest;
 use crate::model::{
     format_bytes, ActivityRecord, DeviceItem, FolderPlanEntry, MediaKind, ScanProgress,
     TransferMode, TransferProgress, TransferSummary,
 };
-use crate::system::{free_disk_space_bytes, play_done_chime, KeepAwakeGuard};
+use crate::system::{free_disk_space_bytes, play_done_chime, same_volume, KeepAwakeGuard};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct LocalOrganizeItem {
@@ -40,6 +41,7 @@ pub struct LocalOrganizePlan {
     pub video_count: usize,
     pub file_count: usize,
     pub sidecar_count: usize,
+    pub skipped_unreadable_count: usize,
 }
 
 /// Scans any messy PC folder (e.g. Downloads or an old dump) and plans exact chronological sorting
@@ -74,6 +76,7 @@ pub fn scan_local_folder_with_progress(
     let canon_dest = fs::canonicalize(&cfg.destination_dir).ok();
     let mut raw_entries: Vec<(PathBuf, DeviceItem)> = Vec::new();
     let mut bytes_found = 0u64;
+    let mut skipped_unreadable = 0usize;
     let mut top_done = 0usize;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     walk_local_dir(
@@ -82,6 +85,7 @@ pub fn scan_local_folder_with_progress(
         canon_dest.as_deref(),
         &mut raw_entries,
         &mut bytes_found,
+        &mut skipped_unreadable,
         true,
         0,
         &mut top_done,
@@ -107,6 +111,7 @@ pub fn scan_local_folder_with_progress(
     let mut plan = LocalOrganizePlan {
         source_dir: source_dir.to_path_buf(),
         dest_free_bytes: free_disk_space_bytes(&cfg.destination_dir),
+        skipped_unreadable_count: skipped_unreadable,
         ..LocalOrganizePlan::default()
     };
     let mut folder_map: BTreeMap<String, FolderPlanEntry> = BTreeMap::new();
@@ -128,10 +133,12 @@ pub fn scan_local_folder_with_progress(
             &archive_index,
         );
 
-        // Never plan moving a file onto itself (guard against None == None)
-        if let (Ok(a), Ok(b)) = (fs::canonicalize(&src_path), fs::canonicalize(&dest_file)) {
-            if a == b {
-                continue;
+        // Avoid expensive per-file canonicalize unless dest already exists on disk
+        if dest_file.exists() {
+            if let (Ok(a), Ok(b)) = (fs::canonicalize(&src_path), fs::canonicalize(&dest_file)) {
+                if a == b {
+                    continue;
+                }
             }
         }
 
@@ -147,27 +154,7 @@ pub fn scan_local_folder_with_progress(
             .parent()
             .unwrap_or(&cfg.destination_dir)
             .to_path_buf();
-        let entry = folder_map.entry(rel_dir.clone()).or_insert_with(|| FolderPlanEntry {
-            relative_dir: rel_dir.clone(),
-            full_path: full_dir,
-            will_create,
-            item_count: 0,
-            total_bytes: 0,
-            photo_count: 0,
-            video_count: 0,
-            file_count: 0,
-            sidecar_count: 0,
-            sample_files: Vec::new(),
-        });
-        entry.item_count += 1;
-        entry.total_bytes = entry.total_bytes.saturating_add(item.size);
-        record_sample_file(&mut entry.sample_files, item.name.clone(), item.size);
-        match item.kind {
-            MediaKind::Photo => entry.photo_count += 1,
-            MediaKind::Video => entry.video_count += 1,
-            MediaKind::File => entry.file_count += 1,
-            MediaKind::Sidecar => entry.sidecar_count += 1,
-        }
+        record_folder_plan_entry(&mut folder_map, rel_dir.clone(), full_dir, will_create, &item);
 
         plan.items.push(LocalOrganizeItem {
             source_path: src_path,
@@ -194,6 +181,7 @@ fn walk_local_dir(
     skip_dest: Option<&Path>,
     out: &mut Vec<(PathBuf, DeviceItem)>,
     bytes_found: &mut u64,
+    skipped_unreadable: &mut usize,
     is_top: bool,
     depth: usize,
     top_done: &mut usize,
@@ -214,9 +202,23 @@ fn walk_local_dir(
         }
     }
 
-    let entries = fs::read_dir(current)
-        .map_err(|e| format!("Failed reading folder {}: {e}", current.display()))?;
-    let mut sorted: Vec<_> = entries.filter_map(Result::ok).collect();
+    let entries = match fs::read_dir(current) {
+        Ok(rd) => rd,
+        Err(e) if is_top => {
+            return Err(format!("Failed reading folder {}: {e}", current.display()));
+        }
+        Err(_) => {
+            *skipped_unreadable += 1;
+            return Ok(());
+        }
+    };
+    let mut sorted = Vec::new();
+    for res in entries {
+        match res {
+            Ok(e) => sorted.push(e),
+            Err(_) => *skipped_unreadable += 1,
+        }
+    }
     sorted.sort_by_key(|e| e.file_name());
 
     let cur_rel = current
@@ -238,6 +240,7 @@ fn walk_local_dir(
         }
         // Use file_type() (lstat / reparse attributes) so symlinks & Windows NTFS junctions are NEVER followed.
         let Ok(ft) = entry.file_type() else {
+            *skipped_unreadable += 1;
             if is_top {
                 *top_done += 1;
             }
@@ -256,6 +259,7 @@ fn walk_local_dir(
                 skip_dest,
                 out,
                 bytes_found,
+                skipped_unreadable,
                 false,
                 depth + 1,
                 top_done,
@@ -266,6 +270,7 @@ fn walk_local_dir(
             )?;
         } else if ft.is_file() {
             let Ok(meta) = entry.metadata() else {
+                *skipped_unreadable += 1;
                 if is_top {
                     *top_done += 1;
                 }
@@ -361,10 +366,18 @@ pub fn execute_local_organize(
         elapsed_secs: 0.0,
         peak_bytes_per_sec: 0.0,
         created_folder_names: Vec::new(),
+        transcode_detected: false,
+        slow_transfer: false,
     };
 
-    const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
-    let same_drive = same_volume_prefix(&plan.source_dir, &cfg.destination_dir);
+    if plan.skipped_unreadable_count > 0 {
+        summary.issues.push(format!(
+            "{} unreadable file(s) or subfolder(s) were skipped during scan.",
+            plan.skipped_unreadable_count
+        ));
+    }
+
+    let same_drive = same_volume(&plan.source_dir, &cfg.destination_dir);
     if !move_files || !same_drive {
         if let Some(free) = free_disk_space_bytes(&cfg.destination_dir) {
             if total_bytes > 0 && total_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free {
@@ -407,6 +420,10 @@ pub fn execute_local_organize(
 
         let Some(parent) = item.planned_dest.parent() else {
             summary.failed_count += 1;
+            summary.issues.push(format!(
+                "{}: invalid destination path (no parent folder)",
+                item.device_item.name
+            ));
             continue;
         };
         let existed = parent.exists();
@@ -426,16 +443,44 @@ pub fn execute_local_organize(
             summary.created_folder_names.push(rel);
         }
 
-        let (src_size, src_sha) = match sha256_file_with_buf(&item.source_path, &mut io_buf) {
-            Ok(v) => v,
-            Err(e) => {
-                summary.failed_count += 1;
-                summary.issues.push(format!("{}: {e}", item.device_item.name));
-                continue;
+        // Fast path: same-volume Move when destination does not yet exist — instant atomic rename without redundant SHA-256 read!
+        if move_files
+            && same_drive
+            && !item.planned_dest.exists()
+            && fs::rename(&item.source_path, &item.planned_dest).is_ok()
+        {
+            let sz = fs::metadata(&item.planned_dest)
+                .map(|m| m.len())
+                .unwrap_or(item.device_item.size);
+            set_file_modified_time(&item.planned_dest, item.device_item.created_at);
+            summary.copied_count += 1;
+            summary.bytes_copied = summary.bytes_copied.saturating_add(sz);
+            summary.verified_count += 1;
+            summary.deleted_count += 1;
+            summary.bytes_freed = summary.bytes_freed.saturating_add(sz);
+            bytes_done = bytes_done.saturating_add(sz);
+            if let Some(p) = item.source_path.parent() {
+                touched_source_dirs.insert(p.to_path_buf());
             }
-        };
+            continue;
+        }
+
+        let (src_size, src_sha) =
+            match sha256_file_with_buf_cancel(&item.source_path, &mut io_buf, cancel) {
+                Ok(v) => v,
+                Err(e) if e == "Cancelled by user" => {
+                    summary.cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    summary.failed_count += 1;
+                    summary.issues.push(format!("{}: {e}", item.device_item.name));
+                    continue;
+                }
+            };
 
         let mut moved_in_place = false;
+        let mut wrote_new_dest = false;
         let target_path = match resolve_unique_or_identical_with_buf(
             &item.planned_dest,
             src_size,
@@ -445,12 +490,7 @@ pub fn execute_local_organize(
             Ok(DestResolution::WriteTo(dest)) => {
                 // Fast path: when moving on the same volume, atomic rename is instant with zero disk duplication
                 if move_files && fs::rename(&item.source_path, &dest).is_ok() {
-                    let secs = item.device_item.created_at.timestamp().max(0) as u64;
-                    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
-                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
-                            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
-                        }
-                    }
+                    set_file_modified_time(&dest, item.device_item.created_at);
                     moved_in_place = true;
                     summary.copied_count += 1;
                     summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
@@ -461,13 +501,14 @@ pub fn execute_local_organize(
                     }
                     dest
                 } else {
-                    let part = parent.join(format!(
-                        ".{}.{idx}.jmi-part",
-                        crate::model::sanitize_filename(&item.device_item.name)
-                    ));
-                    if let Err(e) =
-                        copy_stream_cancellable(&item.source_path, &part, cancel, &mut io_buf)
-                    {
+                    let part = parent.join(format!(".{idx:06}.jmi-part"));
+                    if let Err(e) = copy_stream_cancellable(
+                        &item.source_path,
+                        &part,
+                        item.device_item.created_at,
+                        cancel,
+                        &mut io_buf,
+                    ) {
                         let _ = fs::remove_file(&part);
                         if cancel.load(Ordering::Relaxed) {
                             summary.cancelled = true;
@@ -485,12 +526,7 @@ pub fn execute_local_organize(
                             .push(format!("{}: finalize failed ({e})", item.device_item.name));
                         continue;
                     }
-                    let secs = item.device_item.created_at.timestamp().max(0) as u64;
-                    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
-                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
-                            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
-                        }
-                    }
+                    wrote_new_dest = true;
                     summary.copied_count += 1;
                     summary.bytes_copied = summary.bytes_copied.saturating_add(src_size);
                     dest
@@ -514,15 +550,22 @@ pub fn execute_local_organize(
             summary.verified_count += 1;
             true
         } else {
-            match sha256_file_with_buf(&target_path, &mut io_buf) {
+            match sha256_file_with_buf_cancel(&target_path, &mut io_buf, cancel) {
                 Ok((dsize, dsha)) if dsize == src_size && dsha == src_sha => {
                     summary.verified_count += 1;
                     true
                 }
+                Err(e) if e == "Cancelled by user" => {
+                    summary.cancelled = true;
+                    break;
+                }
                 _ => {
+                    if wrote_new_dest {
+                        let _ = fs::remove_file(&target_path);
+                    }
                     summary.failed_count += 1;
                     summary.issues.push(format!(
-                        "{}: verification mismatch; original kept untouched",
+                        "{}: verification mismatch (corrupt copy removed); original kept untouched",
                         item.device_item.name
                     ));
                     false
@@ -591,18 +634,6 @@ pub fn execute_local_organize(
     summary
 }
 
-fn same_volume_prefix(a: &Path, b: &Path) -> bool {
-    let pa = a.components().next();
-    let pb = b.components().next();
-    matches!(
-        (pa, pb),
-        (
-            Some(std::path::Component::Prefix(x)),
-            Some(std::path::Component::Prefix(y))
-        ) if x.as_os_str().eq_ignore_ascii_case(y.as_os_str())
-    )
-}
-
 /// Removes now-empty nested subdirectories under `source_root` (never removing `source_root` itself).
 fn prune_empty_source_subdirs(source_root: &Path, dirs: &HashSet<PathBuf>) {
     let mut sorted: Vec<&PathBuf> = dirs.iter().collect();
@@ -625,6 +656,7 @@ fn prune_empty_source_subdirs(source_root: &Path, dirs: &HashSet<PathBuf>) {
 fn copy_stream_cancellable(
     src: &Path,
     dst: &Path,
+    modified_dt: DateTime<Utc>,
     cancel: &AtomicBool,
     buf: &mut [u8],
 ) -> Result<(), String> {
@@ -651,6 +683,7 @@ fn copy_stream_cancellable(
     let f = bw
         .into_inner()
         .map_err(|e| format!("Flush error: {}", e.error()))?;
+    set_open_file_modified_time(&f, modified_dt);
     f.sync_all().map_err(|e| format!("Sync error: {e}"))?;
     Ok(())
 }

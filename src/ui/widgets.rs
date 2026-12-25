@@ -1,10 +1,27 @@
 use crate::archive::ArchiveMonthStat;
 use crate::model::format_bytes;
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Mesh, Pos2, Rect,
-    RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Button, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Mesh,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::path::PathBuf;
+
+/// Font family name registered for real Windows `Segoe UI Semibold` (`seguisb.ttf`).
+pub const SEMIBOLD_FAMILY: &str = "semibold";
+
+/// Returns `RichText` styled with real `Segoe UI Semibold` (instead of faux-bold regular).
+pub fn semibold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, FontFamily::Name(SEMIBOLD_FAMILY.into())))
+        .color(color)
+}
+
+/// Returns optically balanced monospace `RichText` (`CascadiaMono` scaled `-0.5pt` to match Segoe UI x-height).
+pub fn mono(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::monospace((size - 0.5).max(9.5)))
+        .color(color)
+}
 
 /// Swiss Monochrome Utility palette — calm matte surfaces, crisp 1px hairlines,
 /// and ONE refined accent color (Swiss Cobalt) used strictly for primary actions,
@@ -26,7 +43,7 @@ pub struct Palette {
     pub accent: Color32,
     pub accent_ink: Color32,
     pub accent_soft: Color32,
-    /// Secondary monochrome chart tone (videos / warnings).
+    /// Secondary chart/warning tone (videos / warnings).
     pub caution: Color32,
     pub caution_soft: Color32,
     /// Destructive / error tone.
@@ -53,8 +70,8 @@ impl Palette {
                 dim: Color32::from_rgb(107, 113, 128),        // #6B7180
                 accent: Color32::from_rgb(59, 130, 246),      // #3B82F6 Swiss Cobalt
                 accent_ink: Color32::WHITE,
-                accent_soft: Color32::from_rgba_unmultiplied(59, 130, 246, 28),
-                caution: Color32::from_rgb(234, 154, 62),     // Warm muted amber
+                accent_soft: Color32::from_rgba_unmultiplied(59, 130, 246, 30),
+                caution: Color32::from_rgb(234, 154, 62),
                 caution_soft: Color32::from_rgba_unmultiplied(234, 154, 62, 26),
                 danger: Color32::from_rgb(239, 83, 80),
                 danger_soft: Color32::from_rgba_unmultiplied(239, 83, 80, 24),
@@ -67,12 +84,12 @@ impl Palette {
                 sidebar: Color32::from_rgb(237, 237, 233),       // #EDEDE9
                 surface: Color32::from_rgb(255, 255, 255),       // #FFFFFF
                 surface_hover: Color32::from_rgb(241, 241, 237), // #F1F1ED
-                well: Color32::from_rgb(231, 231, 226),          // #E7E7E2
+                well: Color32::from_rgb(232, 232, 227),          // #E8E8E3
                 border: Color32::from_rgb(220, 220, 214),        // #DCDCD6
-                border_hi: Color32::from_rgb(193, 193, 185),     // #C1C1B9
+                border_hi: Color32::from_rgb(190, 190, 182),     // #BEBEB6
                 ink: Color32::from_rgb(17, 18, 20),              // #111214
-                muted: Color32::from_rgb(87, 92, 104),           // #575C68
-                dim: Color32::from_rgb(126, 131, 142),           // #7E838E
+                muted: Color32::from_rgb(85, 90, 102),           // #555A66
+                dim: Color32::from_rgb(122, 127, 138),           // #7A7F8A
                 accent: Color32::from_rgb(37, 99, 235),          // #2563EB Swiss Cobalt
                 accent_ink: Color32::WHITE,
                 accent_soft: Color32::from_rgba_unmultiplied(37, 99, 235, 22),
@@ -96,15 +113,11 @@ pub enum Icon {
     Settings,
     Sun,
     Moon,
-    Refresh,
-    External,
     Check,
+    Warning,
+    Stop,
     ChevronRight,
     ChevronDown,
-    Shield,
-    Copy,
-    Trash,
-    ArrowRight,
 }
 
 /// Draws a crisp 1.5px vector icon centered inside `rect`.
@@ -119,7 +132,12 @@ pub fn paint_icon_in(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) 
     match icon {
         Icon::Phone => {
             let body = Rect::from_min_max(pt(6.5, 2.5), pt(17.5, 21.5));
-            p.rect_stroke(body, CornerRadius::same((2.6 * s).round() as u8), st, StrokeKind::Middle);
+            p.rect_stroke(
+                body,
+                CornerRadius::same((2.6 * s).round() as u8),
+                st,
+                StrokeKind::Middle,
+            );
             p.line_segment([pt(10.0, 5.2), pt(14.0, 5.2)], st);
             p.circle_filled(pt(12.0, 18.7), (1.0 * s).max(0.9), color);
         }
@@ -182,7 +200,7 @@ pub fn paint_icon_in(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) 
             }
         }
         Icon::Moon => {
-            let mut pts = Vec::with_capacity(20);
+            let mut pts = Vec::with_capacity(28);
             let c = pt(12.2, 12.0);
             for i in 0..=16 {
                 let deg = 35.0_f32 + (i as f32) * (250.0 / 16.0);
@@ -192,7 +210,6 @@ pub fn paint_icon_in(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) 
                     c.y + 7.2 * s * a.sin(),
                 ));
             }
-            // Inner crescent arc back
             let c2 = pt(15.2, 9.8);
             for i in (0..=10).rev() {
                 let deg = 95.0_f32 + (i as f32) * (155.0 / 10.0);
@@ -207,35 +224,33 @@ pub fn paint_icon_in(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) 
             }
             p.add(Shape::line(pts, st));
         }
-        Icon::Refresh => {
-            let c = pt(12.0, 12.0);
-            let mut pts = Vec::with_capacity(18);
-            for i in 0..=16 {
-                let deg = -55.0_f32 + (i as f32) * (295.0 / 16.0);
-                let a = deg.to_radians();
-                pts.push(Pos2::new(
-                    c.x + 7.2 * s * a.cos(),
-                    c.y + 7.2 * s * a.sin(),
-                ));
-            }
-            p.add(Shape::line(pts, st));
-            p.add(Shape::line(
-                vec![pt(16.2, 4.0), pt(16.2, 8.2), pt(12.0, 8.2)],
-                st,
-            ));
-        }
-        Icon::External => {
-            p.add(Shape::line(
-                vec![pt(10.0, 5.5), pt(18.5, 5.5), pt(18.5, 14.0)],
-                st,
-            ));
-            p.line_segment([pt(6.5, 17.5), pt(18.5, 5.5)], st);
-        }
         Icon::Check => {
             p.add(Shape::line(
                 vec![pt(5.0, 12.5), pt(10.0, 17.2), pt(19.0, 7.0)],
                 st,
             ));
+        }
+        Icon::Warning => {
+            let tri = vec![
+                pt(12.0, 3.8),
+                pt(20.6, 19.2),
+                pt(3.4, 19.2),
+                pt(12.0, 3.8),
+            ];
+            p.add(Shape::line(tri, st));
+            p.line_segment([pt(12.0, 9.5), pt(12.0, 14.0)], st);
+            p.circle_filled(pt(12.0, 16.8), (1.05 * s).max(1.0), color);
+        }
+        Icon::Stop => {
+            let sq = Rect::from_min_max(pt(5.5, 5.5), pt(18.5, 18.5));
+            p.rect_stroke(
+                sq,
+                CornerRadius::same((2.5 * s).round() as u8),
+                st,
+                StrokeKind::Middle,
+            );
+            let inner = Rect::from_min_max(pt(9.2, 9.2), pt(14.8, 14.8));
+            p.rect_filled(inner, CornerRadius::same(1), color);
         }
         Icon::ChevronRight => {
             p.add(Shape::line(
@@ -246,43 +261,6 @@ pub fn paint_icon_in(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) 
         Icon::ChevronDown => {
             p.add(Shape::line(
                 vec![pt(6.2, 9.2), pt(12.0, 15.2), pt(17.8, 9.2)],
-                st,
-            ));
-        }
-        Icon::Shield => {
-            let pts = vec![
-                pt(12.0, 3.0),
-                pt(19.0, 6.0),
-                pt(19.0, 12.5),
-                pt(12.0, 20.5),
-                pt(5.0, 12.5),
-                pt(5.0, 6.0),
-                pt(12.0, 3.0),
-            ];
-            p.add(Shape::line(pts, st));
-        }
-        Icon::Copy => {
-            let front = Rect::from_min_max(pt(8.5, 8.5), pt(19.5, 19.5));
-            p.rect_stroke(front, CornerRadius::same((2.0 * s).round() as u8), st, StrokeKind::Middle);
-            p.add(Shape::line(
-                vec![pt(15.5, 8.5), pt(15.5, 4.5), pt(4.5, 4.5), pt(4.5, 15.5), pt(8.5, 15.5)],
-                st,
-            ));
-        }
-        Icon::Trash => {
-            p.line_segment([pt(4.5, 6.5), pt(19.5, 6.5)], st);
-            p.line_segment([pt(9.5, 4.0), pt(14.5, 4.0)], st);
-            p.add(Shape::line(
-                vec![pt(6.5, 6.5), pt(7.5, 20.0), pt(16.5, 20.0), pt(17.5, 6.5)],
-                st,
-            ));
-            p.line_segment([pt(10.2, 10.5), pt(10.5, 16.5)], st);
-            p.line_segment([pt(13.8, 10.5), pt(13.5, 16.5)], st);
-        }
-        Icon::ArrowRight => {
-            p.line_segment([pt(5.0, 12.0), pt(19.0, 12.0)], st);
-            p.add(Shape::line(
-                vec![pt(13.2, 6.5), pt(19.0, 12.0), pt(13.2, 17.5)],
                 st,
             ));
         }
@@ -303,16 +281,7 @@ pub fn surface_panel(pal: &Palette) -> Frame {
         .inner_margin(Margin::symmetric(18, 14))
 }
 
-/// Compact surface container for tighter cards (e.g., mode/inspector panels).
-pub fn compact_surface(pal: &Palette) -> Frame {
-    Frame::new()
-        .fill(pal.surface)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(14, 10))
-}
-
-/// Clean 1px horizontal divider inside a surface (replaces nested bordered cards!).
+/// Clean 1px horizontal divider inside a surface.
 pub fn hairline_divider(ui: &mut Ui, pal: &Palette) {
     let w = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
@@ -323,7 +292,7 @@ pub fn hairline_divider(ui: &mut Ui, pal: &Palette) {
     );
 }
 
-/// Calm status dot (no radioactive outer glow).
+/// Calm status dot.
 pub fn paint_status_dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 3.6, color);
@@ -345,7 +314,7 @@ pub fn pill_tag(ui: &mut Ui, text: &str, color: Color32, pal: &Palette) {
     p.galley(rect.min + pad, galley, color);
 }
 
-/// Subtle inline metric column (used inside a single surface with vertical hairlines — zero nested boxes!).
+/// Subtle inline metric column.
 pub fn stat_column(
     ui: &mut Ui,
     label: &str,
@@ -357,18 +326,56 @@ pub fn stat_column(
     ui.vertical(|ui| {
         ui.label(RichText::new(label).size(12.0).color(pal.muted));
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(value)
-                .monospace()
-                .size(22.0)
-                .strong()
-                .color(value_color.unwrap_or(pal.ink)),
-        );
+        ui.label(mono(value, 22.0, value_color.unwrap_or(pal.ink)).strong());
         if let Some(s) = sub {
             ui.add_space(1.0);
             ui.label(RichText::new(s).size(11.5).color(pal.dim));
         }
     });
+}
+
+/// Responsive 3-metric strip with crisp 1px vertical hairlines on desktop (`>= 560px`)
+/// and clean stacked layout on narrow viewports.
+pub fn stat_strip_3(
+    ui: &mut Ui,
+    items: [(&str, &str, Option<&str>, Option<Color32>); 3],
+    pal: &Palette,
+) {
+    if ui.available_width() < 560.0 {
+        for (idx, (label, value, sub, col)) in items.into_iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(8.0);
+                hairline_divider(ui, pal);
+                ui.add_space(8.0);
+            }
+            stat_column(ui, label, value, sub, col, pal);
+        }
+        return;
+    }
+
+    let mut col_rects = [Rect::NOTHING; 3];
+    ui.columns(3, |cols| {
+        for (idx, (label, value, sub, col)) in items.into_iter().enumerate() {
+            if idx > 0 {
+                cols[idx].horizontal(|ui| {
+                    ui.add_space(12.0);
+                    stat_column(ui, label, value, sub, col, pal);
+                });
+            } else {
+                stat_column(&mut cols[idx], label, value, sub, col, pal);
+            }
+            col_rects[idx] = cols[idx].min_rect();
+        }
+    });
+    let top = col_rects.iter().map(|r| r.min.y).fold(f32::INFINITY, f32::min);
+    let bot = col_rects.iter().map(|r| r.max.y).fold(f32::NEG_INFINITY, f32::max);
+    if top.is_finite() && bot > top + 4.0 {
+        for sep_idx in [1usize, 2] {
+            let x = col_rects[sep_idx].min.x + 2.0;
+            ui.painter()
+                .vline(x, (top + 2.0)..=(bot - 2.0), Stroke::new(1.0_f32, pal.border));
+        }
+    }
 }
 
 /// Geometric Standby emblem: crisp hairline iPhone outline + subtle USB-C arrow glyph.
@@ -377,11 +384,9 @@ pub fn paint_standby_emblem(ui: &mut Ui, pal: &Palette) {
     let p = ui.painter();
     let c = rect.center();
 
-    // Soft circular stage disc
     p.circle_filled(c, 30.0, pal.well);
-    p.circle_stroke(c, 30.0, Stroke::new(1.0_f32, pal.border), );
+    p.circle_stroke(c, 30.0, Stroke::new(1.0_f32, pal.border));
 
-    // Crisp monochrome iPhone silhouette
     let phone = Rect::from_center_size(Pos2::new(c.x - 6.0, c.y), Vec2::new(20.0, 34.0));
     p.rect_stroke(
         phone,
@@ -398,7 +403,6 @@ pub fn paint_standby_emblem(ui: &mut Ui, pal: &Palette) {
     );
     p.circle_filled(Pos2::new(phone.center().x, phone.max.y - 4.0), 1.2, pal.muted);
 
-    // Calm Swiss Cobalt directional arrow emerging to the right
     let ay = c.y;
     let ax0 = c.x + 8.0;
     let ax1 = c.x + 19.0;
@@ -414,8 +418,22 @@ pub fn paint_standby_emblem(ui: &mut Ui, pal: &Palette) {
     ));
 }
 
+/// Geometric Drop-Folder emblem for empty Organize PC state.
+pub fn paint_drop_folder_emblem(ui: &mut Ui, pal: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::hover());
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle_filled(c, 26.0, pal.well);
+    p.circle_stroke(c, 26.0, Stroke::new(1.0_f32, pal.border));
+    paint_icon_in(
+        p,
+        Rect::from_center_size(c, Vec2::splat(26.0)),
+        Icon::Folder,
+        pal.accent,
+    );
+}
+
 /// Crisp progress bar (slim 8px capsule track with single calm Swiss Cobalt fill).
-/// When `fraction` is `None`, animates a calm smooth indeterminate bar.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_progress_bar(
     ui: &mut Ui,
@@ -430,13 +448,7 @@ pub fn paint_progress_bar(
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(right) = right_label {
-                    ui.label(
-                        RichText::new(right)
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(pal.ink),
-                    );
+                    ui.label(mono(right, 11.5, pal.ink).strong());
                 }
                 if let Some(left) = left_label {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -484,7 +496,8 @@ pub fn paint_progress_bar(
     }
 }
 
-/// Refined macOS-Sequoia-style segmented iPhone Storage bar with live Before -> After reclaim projection.
+/// Refined segmented iPhone Storage bar with strictly proportional Before -> After reclaim projection
+/// and flat inner seam (zero rounded-corner notch, zero artificial inflation of tiny slivers).
 pub fn paint_storage_reclaim_bar(
     ui: &mut Ui,
     total_bytes: u64,
@@ -516,44 +529,22 @@ pub fn paint_storage_reclaim_bar(
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if reclaim > 0 {
-                ui.label(
-                    RichText::new(format!("+{}", format_bytes(reclaim)))
-                        .monospace()
-                        .size(11.0)
-                        .strong()
-                        .color(pal.accent),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} → {} free",
-                        format_bytes(free_bytes),
-                        format_bytes(after_free)
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(pal.ink),
-                );
+                ui.label(mono(format!("+{}", format_bytes(reclaim)), 11.5, pal.accent).strong());
+                ui.label(mono(
+                    format!("{} → {} free", format_bytes(free_bytes), format_bytes(after_free)),
+                    11.5,
+                    pal.ink,
+                ));
             } else {
-                ui.label(
-                    RichText::new(format!("{} free", format_bytes(free_bytes)))
-                        .monospace()
-                        .size(11.0)
-                        .strong()
-                        .color(pal.ink),
-                );
+                ui.label(mono(format!("{} free", format_bytes(free_bytes)), 11.5, pal.ink).strong());
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{} / {}",
-                            format_bytes(used),
-                            format_bytes(total_bytes)
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(pal.muted),
-                    )
+                    egui::Label::new(mono(
+                        format!("{} / {}", format_bytes(used), format_bytes(total_bytes)),
+                        11.5,
+                        pal.muted,
+                    ))
                     .truncate(),
                 );
             });
@@ -568,51 +559,73 @@ pub fn paint_storage_reclaim_bar(
         return;
     }
     let p = ui.painter();
-    let cr = CornerRadius::same(5);
-    p.rect_filled(rect, cr, pal.well);
+    let cr_all = CornerRadius::same(5);
+    p.rect_filled(rect, cr_all, pal.well);
 
     let remain_w = rect.width() * after_ratio;
-    if remain_w > 1.5 {
+    let used_x = rect.min.x + rect.width() * used_ratio;
+    let remain_x = rect.min.x + remain_w;
+    let has_reclaim = reclaim > 0 && used_x > rect.min.x + 1.0;
+
+    if remain_w > 1.0 {
+        let cr_left = if has_reclaim {
+            CornerRadius {
+                nw: 5,
+                sw: 5,
+                ne: 0,
+                se: 0,
+            }
+        } else {
+            cr_all
+        };
         p.rect_filled(
             Rect::from_min_size(rect.min, Vec2::new(remain_w, rect.height())),
-            cr,
+            cr_left,
             used_col,
         );
     }
 
-    let used_x = rect.min.x + rect.width() * used_ratio;
-    let remain_x = rect.min.x + remain_w;
-    if reclaim > 0 && used_x > rect.min.x + 2.0 {
-        let vis_x0 = remain_x.min((used_x - 8.0).max(rect.min.x));
+    if has_reclaim {
+        let true_reclaim_w = (used_x - remain_x).max(0.0);
+        // Keep proportional; only if sub-2.5px draw a crisp 2.5px cobalt tick at the boundary (never inflate to 8px)
+        let vis_w = true_reclaim_w.max(2.5);
+        let vis_x0 = (used_x - vis_w).max(rect.min.x);
         let reclaim_rect = Rect::from_min_max(
             Pos2::new(vis_x0, rect.min.y),
             Pos2::new(used_x, rect.max.y),
         );
-        p.rect_filled(reclaim_rect, CornerRadius::same(4), pal.accent);
+        let cr_reclaim = if remain_w > 1.0 {
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 5,
+                se: 5,
+            }
+        } else {
+            cr_all
+        };
+        p.rect_filled(reclaim_rect, cr_reclaim, pal.accent);
 
-        // Crisp subtle diagonal hatching across space about to be freed
-        let clipped = p.with_clip_rect(reclaim_rect.shrink(0.5));
-        let hatch_col = Color32::from_rgba_unmultiplied(255, 255, 255, 65);
-        let mut hx = reclaim_rect.min.x - rect.height();
-        while hx < reclaim_rect.max.x + rect.height() {
-            clipped.line_segment(
-                [
-                    Pos2::new(hx, reclaim_rect.max.y),
-                    Pos2::new(hx + rect.height(), reclaim_rect.min.y),
-                ],
-                Stroke::new(1.1_f32, hatch_col),
-            );
-            hx += 5.5;
+        if vis_w >= 6.0 {
+            let clipped = p.with_clip_rect(reclaim_rect.shrink(0.5));
+            let hatch_col = Color32::from_rgba_unmultiplied(255, 255, 255, 65);
+            let mut hx = reclaim_rect.min.x - rect.height();
+            while hx < reclaim_rect.max.x + rect.height() {
+                clipped.line_segment(
+                    [
+                        Pos2::new(hx, reclaim_rect.max.y),
+                        Pos2::new(hx + rect.height(), reclaim_rect.min.y),
+                    ],
+                    Stroke::new(1.1_f32, hatch_col),
+                );
+                hx += 5.5;
+            }
         }
 
-        // Crisp 2px surface separator between kept and freed segments
-        if vis_x0 > rect.min.x + 3.0 {
+        if remain_w > 2.0 && vis_x0 > rect.min.x + 2.0 {
             p.line_segment(
-                [
-                    Pos2::new(vis_x0, rect.min.y),
-                    Pos2::new(vis_x0, rect.max.y),
-                ],
-                Stroke::new(2.0_f32, pal.surface),
+                [Pos2::new(vis_x0, rect.min.y), Pos2::new(vis_x0, rect.max.y)],
+                Stroke::new(1.5_f32, pal.surface),
             );
         }
     }
@@ -688,8 +701,14 @@ pub fn paint_media_mix_bar(
     resp.on_hover_text(tips.join("  ·  "));
 }
 
-/// Calm inline step indicator for active transfers (`Copy` -> `Verify SHA-256` -> `Free space`).
-pub fn paint_stage_pipeline(ui: &mut Ui, stage: &str, move_mode: bool, pal: &Palette) {
+/// Calm inline step indicator for active transfers (`Copy` -> `Verify SHA-256` -> `Free space` / `Move to archive`).
+pub fn paint_stage_pipeline(
+    ui: &mut Ui,
+    stage: &str,
+    move_mode: bool,
+    is_pc: bool,
+    pal: &Palette,
+) {
     let active_idx = if stage.starts_with("Freeing") || stage == "Moving" {
         2
     } else if stage.starts_with("Verif") {
@@ -697,10 +716,15 @@ pub fn paint_stage_pipeline(ui: &mut Ui, stage: &str, move_mode: bool, pal: &Pal
     } else {
         0
     };
-    let steps: &[&str] = if move_mode {
-        &["Copy", "Verify SHA-256", "Free space"]
+    let final_step = if is_pc {
+        "Move to archive"
     } else {
-        &["Copy", "Verify SHA-256"]
+        "Free space"
+    };
+    let steps: Vec<&str> = if move_mode {
+        vec!["Copy", "Verify SHA-256", final_step]
+    } else {
+        vec!["Copy", "Verify SHA-256"]
     };
 
     ui.horizontal(|ui| {
@@ -720,7 +744,8 @@ pub fn paint_stage_pipeline(ui: &mut Ui, stage: &str, move_mode: bool, pal: &Pal
                 .layout_no_wrap((*label).to_string(), FontId::proportional(11.5), ink);
             let lead = if is_done { 14.0 } else { 0.0 };
             let pad = Vec2::new(9.0, 3.5);
-            let size = Vec2::new(galley.size().x + lead + pad.x * 2.0, galley.size().y + pad.y * 2.0);
+            let size =
+                Vec2::new(galley.size().x + lead + pad.x * 2.0, galley.size().y + pad.y * 2.0);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::same(7), bg);
@@ -737,7 +762,11 @@ pub fn paint_stage_pipeline(ui: &mut Ui, stage: &str, move_mode: bool, pal: &Pal
                 );
                 paint_icon_in(p, icon_rect, Icon::Check, pal.accent);
             }
-            p.galley(Pos2::new(rect.min.x + pad.x + lead, rect.min.y + pad.y), galley, ink);
+            p.galley(
+                Pos2::new(rect.min.x + pad.x + lead, rect.min.y + pad.y),
+                galley,
+                ink,
+            );
 
             if idx + 1 < steps.len() {
                 let (conn, _) = ui.allocate_exact_size(Vec2::new(14.0, 12.0), Sense::hover());
@@ -753,8 +782,8 @@ pub fn paint_stage_pipeline(ui: &mut Ui, stage: &str, move_mode: bool, pal: &Pal
     });
 }
 
-/// Interactive Archive Storage Spectrum chart with contextual hover dimming.
-/// Hovering a month bar highlights it and softly dims siblings; clicking opens that month folder.
+/// Interactive Archive Storage Spectrum chart with contextual hover dimming,
+/// flat-joined stacked bars (rounded top cap only), and 100% / 50% / 0 Y-axis labels.
 pub fn paint_archive_spectrum_chart(
     ui: &mut Ui,
     months: &[ArchiveMonthStat],
@@ -776,7 +805,7 @@ pub fn paint_archive_spectrum_chart(
         .unwrap_or(1)
         .max(1);
 
-    let total_h = 160.0;
+    let total_h = 164.0;
     let w = ui.available_width().max(120.0);
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::click());
     if !ui.is_rect_visible(outer) {
@@ -785,32 +814,32 @@ pub fn paint_archive_spectrum_chart(
 
     let p = ui.painter();
     let label_band_h = 22.0;
-    let top_pad = 18.0;
-    let side_pad = 4.0;
+    let top_pad = 16.0;
+    let left_pad = 54.0;
+    let right_pad = 6.0;
     let plot = Rect::from_min_max(
-        Pos2::new(outer.min.x + side_pad, outer.min.y + top_pad),
-        Pos2::new(outer.max.x - side_pad, outer.max.y - label_band_h),
+        Pos2::new(outer.min.x + left_pad, outer.min.y + top_pad),
+        Pos2::new(outer.max.x - right_pad, outer.max.y - label_band_h),
     );
 
-    // 3 quiet horizontal hairlines (100%, 50%, baseline)
-    for (frac, stroke_col) in [
-        (0.0_f32, pal.border),
-        (0.5_f32, pal.border),
-        (1.0_f32, pal.border_hi),
+    // 3 quiet horizontal hairlines + calibrated Y-axis labels (Peak, 50%, 0)
+    for (frac, stroke_col, lbl) in [
+        (0.0_f32, pal.border, format_bytes(max_bytes)),
+        (0.5_f32, pal.border, format_bytes(max_bytes / 2)),
+        (1.0_f32, pal.border_hi, "0".to_string()),
     ] {
         let y = plot.top() + plot.height() * frac;
         p.hline(plot.x_range(), y, Stroke::new(1.0_f32, stroke_col));
+        let g = p.layout_no_wrap(lbl, FontId::monospace(9.5), pal.dim);
+        p.galley(
+            Pos2::new(
+                (plot.left() - g.size().x - 8.0).max(outer.min.x),
+                y - g.size().y * 0.5,
+            ),
+            g,
+            pal.dim,
+        );
     }
-    let peak_galley = p.layout_no_wrap(
-        format!("Peak {}", format_bytes(max_bytes)),
-        FontId::monospace(10.0),
-        pal.dim,
-    );
-    p.galley(
-        Pos2::new(plot.right() - peak_galley.size().x, outer.min.y + 1.0),
-        peak_galley,
-        pal.dim,
-    );
 
     let count = visible.len();
     let slot_w = plot.width() / (count as f32).max(1.0);
@@ -819,7 +848,7 @@ pub fn paint_archive_spectrum_chart(
 
     let mut hovered_idx: Option<usize> = None;
     if let Some(hp) = hover_pos {
-        if outer.contains(hp) {
+        if outer.contains(hp) && hp.x >= plot.left() {
             for idx in 0..count {
                 let cx = plot.left() + slot_w * (idx as f32 + 0.5);
                 if (hp.x - cx).abs() <= slot_w * 0.5 {
@@ -855,67 +884,68 @@ pub fn paint_archive_spectrum_chart(
         }
 
         let frac = (m.total_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
-        let bar_h = (plot.height() * frac).max(6.0);
+        let bar_h = (plot.height() * frac).max(5.0);
         let bar_rect = Rect::from_min_max(
             Pos2::new(cx - bar_w * 0.5, plot.bottom() - bar_h),
             Pos2::new(cx + bar_w * 0.5, plot.bottom()),
         );
 
         let total_b = m.total_bytes.max(1) as f32;
-        let photo_h = if m.photo_bytes > 0 {
-            (bar_h * (m.photo_bytes as f32 / total_b)).max(3.0)
-        } else {
-            0.0
-        };
-        let video_h = if m.video_bytes > 0 {
-            (bar_h * (m.video_bytes as f32 / total_b)).max(3.0)
-        } else {
-            0.0
-        };
-        let file_h = if m.file_bytes > 0 {
-            (bar_h - photo_h - video_h).max(3.0)
-        } else {
-            0.0
-        };
-        let sum_h = (photo_h + video_h + file_h).max(1.0);
+        let active_segs: Vec<(f32, Color32)> = [
+            (m.photo_bytes, pal.accent),
+            (m.video_bytes, pal.caution),
+            (m.file_bytes, pal.neutral_series),
+        ]
+        .into_iter()
+        .filter(|(b, _)| *b > 0)
+        .map(|(b, col)| ((bar_h * (b as f32 / total_b)).max(2.0), col))
+        .collect();
+
+        let sum_h: f32 = active_segs.iter().map(|(h, _)| *h).sum::<f32>().max(1.0);
         let scale = if sum_h > bar_h { bar_h / sum_h } else { 1.0 };
 
         let mut cur_y = plot.bottom();
-        let mut drawn_any = false;
-        for (seg_h, base_col) in [
-            (photo_h * scale, pal.accent),
-            (video_h * scale, pal.caution),
-            (file_h * scale, pal.neutral_series),
-        ] {
-            if seg_h <= 0.5 {
-                continue;
-            }
-            let bottom_y = if drawn_any {
-                (cur_y - 1.5).max(bar_rect.top())
+        let last_seg = active_segs.len().saturating_sub(1);
+        for (sidx, (seg_h, base_col)) in active_segs.into_iter().enumerate() {
+            let h = seg_h * scale;
+            let top_y = if sidx == last_seg {
+                bar_rect.top()
+            } else {
+                (cur_y - h).max(bar_rect.top())
+            };
+            let bottom_y = if sidx > 0 && cur_y - top_y > 3.0 {
+                cur_y - 1.0
             } else {
                 cur_y
             };
-            let top_y = (cur_y - seg_h).max(bar_rect.top());
-            if bottom_y - top_y > 0.5 {
-                let col = base_col.gamma_multiply(dim_factor);
+            if bottom_y > top_y + 0.5 {
+                let cr = if sidx == last_seg {
+                    CornerRadius {
+                        nw: 3,
+                        ne: 3,
+                        sw: 0,
+                        se: 0,
+                    }
+                } else {
+                    CornerRadius::ZERO
+                };
                 p.rect_filled(
                     Rect::from_min_max(
                         Pos2::new(bar_rect.left(), top_y),
                         Pos2::new(bar_rect.right(), bottom_y),
                     ),
-                    CornerRadius::same(3),
-                    col,
+                    cr,
+                    base_col.gamma_multiply(dim_factor),
                 );
             }
             cur_y = top_y;
-            drawn_any = true;
         }
 
         if idx % label_stride == 0 || idx + 1 == count {
             let lbl_col = if is_hovered { pal.ink } else { pal.dim };
-            let g = p.layout_no_wrap(m.short_label.clone(), FontId::monospace(10.0), lbl_col);
+            let g = p.layout_no_wrap(m.short_label.clone(), FontId::monospace(9.5), lbl_col);
             let lx =
-                (cx - g.size().x * 0.5).clamp(outer.min.x + 4.0, outer.max.x - g.size().x - 4.0);
+                (cx - g.size().x * 0.5).clamp(plot.left(), outer.max.x - g.size().x - 4.0);
             p.galley(Pos2::new(lx, plot.bottom() + 6.0), g, lbl_col);
         }
     }
@@ -949,7 +979,7 @@ pub fn paint_archive_spectrum_chart(
     clicked_path
 }
 
-/// Live 40-sample throughput area sparkline (Geist-inspired crisp polyline + vertical gradient mesh).
+/// Live 40-sample throughput area sparkline.
 #[derive(Default)]
 pub(super) struct Throughput {
     samples: std::collections::VecDeque<f32>,
@@ -1023,7 +1053,7 @@ impl Throughput {
         } else {
             format!("Peak {peak:.1} MB/s")
         };
-        let g = p.layout_no_wrap(peak_txt, FontId::monospace(10.0), pal.dim);
+        let g = p.layout_no_wrap(peak_txt, FontId::monospace(9.5), pal.dim);
         p.galley(Pos2::new(plot.left() + 2.0, plot.top()), g, pal.dim);
     }
 }
@@ -1042,23 +1072,28 @@ pub(super) fn tactile(response: egui::Response, border_col: Color32, radius: u8,
         .clicked()
 }
 
-/// Restrained monochrome filter/toggle chip — NEVER sprays loud neon fills across the screen.
-/// Selected chips elevate cleanly in monochrome (`surface_hover` + `border_hi` + primary ink).
+/// Calibrated filter/toggle chip: soft cobalt tint + crisp border when active across BOTH Dark & Light modes.
 pub fn filter_chip(ui: &mut Ui, label: &str, selected: bool, pal: &Palette) -> bool {
-    let (fill, stroke, text_col) = if selected {
+    let (fill, stroke, text) = if selected {
+        let border = if pal.dark {
+            pal.accent.gamma_multiply(0.75)
+        } else {
+            pal.accent.gamma_multiply(0.60)
+        };
+        let ink = if pal.dark { pal.ink } else { pal.accent };
         (
-            if pal.dark {
-                Color32::from_rgb(38, 42, 52)
-            } else {
-                Color32::from_rgb(24, 26, 31)
-            },
-            Stroke::new(1.0_f32, if pal.dark { pal.border_hi } else { Color32::from_rgb(24, 26, 31) }),
-            if pal.dark { pal.ink } else { Color32::WHITE },
+            pal.accent_soft,
+            Stroke::new(1.0_f32, border),
+            semibold(label, 12.0, ink),
         )
     } else {
-        (Color32::TRANSPARENT, Stroke::new(1.0_f32, pal.border), pal.muted)
+        (
+            Color32::TRANSPARENT,
+            Stroke::new(1.0_f32, pal.border),
+            RichText::new(label).size(12.0).color(pal.muted),
+        )
     };
-    let btn = Button::new(RichText::new(label).size(12.0).color(text_col))
+    let btn = Button::new(text)
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(7))
@@ -1066,44 +1101,81 @@ pub fn filter_chip(ui: &mut Ui, label: &str, selected: bool, pal: &Palette) -> b
     tactile(ui.add(btn), pal.border_hi, 7, ui)
 }
 
-/// Secondary crisp utility button.
+/// Secondary crisp utility button (pure surface fill in Light mode so it never looks washed-out).
 pub fn secondary_button(ui: &mut Ui, label: &str, pal: &Palette, min_h: f32) -> bool {
+    let fill = if pal.dark {
+        pal.surface_hover
+    } else {
+        pal.surface
+    };
     let btn = Button::new(RichText::new(label).size(12.5).color(pal.ink))
-        .fill(pal.surface_hover)
+        .fill(fill)
         .stroke(Stroke::new(1.0_f32, pal.border_hi))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, min_h));
     tactile(ui.add(btn), pal.accent, 8, ui)
 }
 
-/// Subtle ghost text button (no border at rest, soft hover surface).
-pub fn ghost_button(ui: &mut Ui, label: &str, color: Color32, pal: &Palette, min_h: f32) -> bool {
-    let btn = Button::new(RichText::new(label).size(12.5).color(color))
-        .fill(Color32::TRANSPARENT)
+/// Compact solid Swiss Cobalt primary button (used for focused standalone CTAs like Standby Scan / Start Wi-Fi).
+pub fn compact_primary_button(
+    ui: &mut Ui,
+    label: &str,
+    min_size: Vec2,
+    pal: &Palette,
+) -> bool {
+    let btn = Button::new(semibold(label, 13.5, pal.accent_ink))
+        .fill(pal.accent)
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(CornerRadius::same(9))
+        .min_size(min_size);
+    tactile(
+        ui.add(btn),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 90),
+        9,
+        ui,
+    )
+}
+
+/// Destructive confirm button (solid danger red, crisp white semibold text).
+pub fn danger_button(ui: &mut Ui, label: &str, pal: &Palette, min_h: f32) -> bool {
+    let btn = Button::new(semibold(label, 12.0, Color32::WHITE))
+        .fill(pal.danger)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, min_h));
-    let resp = ui.add(btn);
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(resp.rect, CornerRadius::same(7), pal.surface_hover);
-        let g = ui
-            .painter()
-            .layout_no_wrap(label.to_string(), FontId::proportional(12.5), color);
-        ui.painter().galley(
-            Pos2::new(
-                resp.rect.center().x - g.size().x * 0.5,
-                resp.rect.center().y - g.size().y * 0.5,
-            ),
-            g,
-            color,
-        );
+    tactile(
+        ui.add(btn),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 90),
+        8,
+        ui,
+    )
+}
+
+/// Subtle ghost text button (paints hover background BEFORE text — zero double-draw or washout!).
+pub fn ghost_button(ui: &mut Ui, label: &str, color: Color32, pal: &Palette, min_h: f32) -> bool {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), color);
+    let pad = Vec2::new(8.0, 4.0);
+    let size = Vec2::new(galley.size().x + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(min_h));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, CornerRadius::same(7), pal.surface_hover);
     }
+    p.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        color,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
 
-/// The ONE unmistakable Primary CTA button on the screen (solid Swiss Cobalt with white ink).
+/// The ONE unmistakable Primary CTA button on the screen (solid Swiss Cobalt with white semibold ink).
 pub fn primary_cta(
     ui: &mut Ui,
     label: &str,
@@ -1114,7 +1186,7 @@ pub fn primary_cta(
 ) -> bool {
     let fill = if enabled { accent } else { pal.well };
     let text_col = if enabled { ink } else { pal.dim };
-    let btn = Button::new(RichText::new(label).size(14.5).strong().color(text_col))
+    let btn = Button::new(semibold(label, 14.5, text_col))
         .fill(fill)
         .stroke(if enabled {
             Stroke::NONE
@@ -1126,7 +1198,6 @@ pub fn primary_cta(
         ui.add_sized([ui.available_width(), 44.0], btn)
     });
     if enabled {
-        // Subtle 1px top sheen highlight for machined button feel
         let r = response.inner.rect;
         ui.painter().hline(
             (r.min.x + 8.0)..=(r.max.x - 8.0),

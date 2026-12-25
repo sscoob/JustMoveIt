@@ -1,4 +1,6 @@
-use crate::archive::{extract_media_date_for_name, natural_folder_sort_key, ArchiveIndex};
+use crate::archive::{
+    extract_media_date_for_name, natural_folder_sort_key, normalize_iphone_stem, ArchiveIndex,
+};
 use crate::config::AppConfig;
 use crate::device::DeviceBackend;
 use crate::manifest::{ManifestEntry, SyncManifest};
@@ -16,11 +18,12 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024; // 256 MB safety headroom
+pub const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024; // 256 MB safety headroom
+const LOW_IPHONE_FREE_BYTES: u64 = 500 * 1024 * 1024; // 500 MB iOS transfer buffer warning threshold
 const IO_BUF_SIZE: usize = 1024 * 1024; // 1 MB buffered I/O & SHA-256 readback buffer
 const DELETE_BATCH_SIZE: usize = 48; // Batch iOS PTP deletes to avoid per-item SQLite thrash
 const REOPEN_EVERY_DELETES: usize = 400; // Refresh WPD/PTP session to prevent long-run iOS throttling
@@ -117,17 +120,45 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
+pub fn set_open_file_modified_time(file: &File, dt: DateTime<Utc>) {
+    let secs = dt.timestamp().max(0) as u64;
+    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+        let _ = file.set_times(FileTimes::new().set_modified(sys_t));
+    }
+}
+
+pub fn set_file_modified_time(path: &Path, dt: DateTime<Utc>) {
+    let secs = dt.timestamp().max(0) as u64;
+    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(path) {
+            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
+        }
+    }
+}
+
 pub fn sha256_file(path: &Path) -> Result<(u64, String), String> {
     let mut buf = vec![0u8; IO_BUF_SIZE];
     sha256_file_with_buf(path, &mut buf)
 }
 
 pub fn sha256_file_with_buf(path: &Path, buf: &mut [u8]) -> Result<(u64, String), String> {
+    let never_cancel = AtomicBool::new(false);
+    sha256_file_with_buf_cancel(path, buf, &never_cancel)
+}
+
+pub fn sha256_file_with_buf_cancel(
+    path: &Path,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<(u64, String), String> {
     let mut f = File::open(path)
         .map_err(|e| format!("Verification failed opening {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled by user".to_string());
+        }
         let n = f
             .read(buf)
             .map_err(|e| format!("Verification failed reading {}: {e}", path.display()))?;
@@ -149,22 +180,29 @@ pub fn item_enabled(kind: MediaKind, cfg: &AppConfig) -> bool {
     }
 }
 
-/// Builds a pairing lookup so `.AAE`/`.XMP` sidecars inherit the exact media type and date
-/// of their sibling photo or video in the same folder (e.g. `IMG_4821.AAE` -> `IMG_4821.HEIC`).
-pub fn build_sidecar_pair_map(items: &[DeviceItem]) -> HashMap<(String, String), (MediaKind, DateTime<Utc>)> {
+/// Builds a pairing lookup so `.AAE`/`.XMP` sidecars (including `IMG_O####.AAE` / `IMG_E####.AAE`)
+/// and Live Photo `.MOV` companions inherit the exact media type and date of their sibling photo
+/// in the same folder (e.g. `IMG_4821.AAE` / `IMG_4821.MOV` -> `IMG_4821.HEIC`).
+pub fn build_sidecar_pair_map(
+    items: &[DeviceItem],
+) -> HashMap<(String, String), (MediaKind, DateTime<Utc>)> {
     let mut map = HashMap::new();
     for item in items {
         if matches!(item.kind, MediaKind::Photo | MediaKind::Video) {
             if let Some(stem) = file_stem_lower(&item.name) {
-                let key = (item.relative_folder.to_ascii_lowercase(), stem);
-                // Prefer Photo over Video if Live Photo has both .HEIC and .MOV with same stem
-                map.entry(key)
-                    .and_modify(|existing: &mut (MediaKind, DateTime<Utc>)| {
-                        if item.kind == MediaKind::Photo {
-                            *existing = (item.kind, item.created_at);
-                        }
-                    })
-                    .or_insert((item.kind, item.created_at));
+                let folder = item.relative_folder.to_ascii_lowercase();
+                let normalized = normalize_iphone_stem(&stem);
+                for key_stem in [stem.clone(), normalized] {
+                    let key = (folder.clone(), key_stem);
+                    // Prefer Photo over Video if Live Photo has both .HEIC and .MOV with same stem
+                    map.entry(key)
+                        .and_modify(|existing: &mut (MediaKind, DateTime<Utc>)| {
+                            if item.kind == MediaKind::Photo {
+                                *existing = (item.kind, item.created_at);
+                            }
+                        })
+                        .or_insert((item.kind, item.created_at));
+                }
             }
         }
     }
@@ -184,16 +222,124 @@ pub fn effective_category_and_date(
     item: &DeviceItem,
     sidecar_pairs: &HashMap<(String, String), (MediaKind, DateTime<Utc>)>,
 ) -> (&'static str, DateTime<Utc>) {
-    if item.kind == MediaKind::Sidecar {
-        if let Some(stem) = file_stem_lower(&item.name) {
-            if let Some(&(parent_kind, parent_dt)) =
-                sidecar_pairs.get(&(item.relative_folder.to_ascii_lowercase(), stem))
-            {
+    if let Some(stem) = file_stem_lower(&item.name) {
+        let folder = item.relative_folder.to_ascii_lowercase();
+        let norm = normalize_iphone_stem(&stem);
+        let found = sidecar_pairs
+            .get(&(folder.clone(), stem))
+            .or_else(|| sidecar_pairs.get(&(folder, norm)));
+        if let Some(&(parent_kind, parent_dt)) = found {
+            if item.kind == MediaKind::Sidecar {
                 return (parent_kind.folder_name(), parent_dt);
+            }
+            // Live Photo `.MOV` companion inherits sibling photo date so midnight shots stay in same month
+            if item.kind == MediaKind::Video
+                && parent_kind == MediaKind::Photo
+                && item.name.to_ascii_lowercase().ends_with(".mov")
+            {
+                return (item.kind.folder_name(), parent_dt);
             }
         }
     }
     (item.kind.folder_name(), item.created_at)
+}
+
+/// Returns strict delete-order rank:
+/// - `0`: original media/files (deleted first)
+/// - `1`: iOS edited renditions (`IMG_E1234.*` or `ABCD` + `E` + digits, never `VACATION_EVENING.MP4`)
+/// - `2`: `.AAE` / `.XMP` sidecars (deleted last)
+pub(crate) fn delete_sort_rank(filename: &str) -> u8 {
+    let upper = filename.to_ascii_uppercase();
+    if upper.ends_with(".AAE") || upper.ends_with(".XMP") {
+        return 2;
+    }
+    let stem = upper.rsplit_once('.').map(|(s, _)| s).unwrap_or(&upper);
+    let b = stem.as_bytes();
+    // Match `IMG_E1234` (or `ABC_E1234`) where `_E` is immediately followed by an ASCII digit
+    let is_underscore_e = b.len() >= 6
+        && b[..3].iter().all(|c| c.is_ascii_alphabetic())
+        && b[3] == b'_'
+        && b[4] == b'E'
+        && b[5].is_ascii_digit();
+    // Match 4-letter + E + digits (e.g. `ABCDE1234`)
+    let is_four_letter_e = b.len() >= 6
+        && b[..4].iter().all(|c| c.is_ascii_alphabetic())
+        && b[4] == b'E'
+        && b[5].is_ascii_digit();
+    if is_underscore_e || is_four_letter_e {
+        1
+    } else {
+        0
+    }
+}
+
+/// Detects iOS default `Settings -> Photos -> Transfer to Mac or PC -> Automatic` transcoding,
+/// where WPD reports the original `.HEIC`/`.MOV` size while `GetStream` delivers transcoded JPEG/MP4 bytes.
+fn detect_ios_transcode_mismatch(
+    part_path: &Path,
+    filename: &str,
+    expected_size: u64,
+    written_size: u64,
+) -> bool {
+    if expected_size == 0 || written_size == 0 || written_size == expected_size {
+        return false;
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Ok(mut f) = File::open(part_path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    if n < 4 {
+        return false;
+    }
+    // HEIC/HEIF file streamed as JPEG (FF D8 FF)
+    if matches!(ext.as_str(), "heic" | "heif") && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF
+    {
+        return true;
+    }
+    // MOV/HEVC file transcoded on the fly to MP4/H.264 (clean ftyp box with distinct byte length)
+    if ext == "mov" && n >= 12 && &head[4..8] == b"ftyp" {
+        return true;
+    }
+    false
+}
+
+/// Inserts or updates a folder entry in `plan_map` (shared between USB scan and Organize PC).
+pub(crate) fn record_folder_plan_entry(
+    plan_map: &mut BTreeMap<String, FolderPlanEntry>,
+    rel_dir: String,
+    full_dir: PathBuf,
+    will_create: bool,
+    item: &DeviceItem,
+) {
+    let entry = plan_map.entry(rel_dir.clone()).or_insert_with(|| FolderPlanEntry {
+        relative_dir: rel_dir,
+        full_path: full_dir,
+        will_create,
+        item_count: 0,
+        total_bytes: 0,
+        photo_count: 0,
+        video_count: 0,
+        file_count: 0,
+        sidecar_count: 0,
+        sample_files: Vec::new(),
+    });
+    entry.item_count += 1;
+    entry.total_bytes = entry.total_bytes.saturating_add(item.size);
+    record_sample_file(&mut entry.sample_files, item.name.clone(), item.size);
+    match item.kind {
+        MediaKind::Photo => entry.photo_count += 1,
+        MediaKind::Video => entry.video_count += 1,
+        MediaKind::File => entry.file_count += 1,
+        MediaKind::Sidecar => entry.sidecar_count += 1,
+    }
 }
 
 /// Resolves `(full_dest_file_path, relative_folder_display, folder_will_be_created)` for an item.
@@ -461,33 +607,16 @@ pub fn build_scan_result(
                 res.file_bytes = res.file_bytes.saturating_add(item.size);
             }
         }
+        if item.size == 0 {
+            res.zero_byte_count += 1;
+        }
         res.total_new_bytes = res.total_new_bytes.saturating_add(item.size);
 
         let full_dir = dest_file
             .parent()
             .unwrap_or(&cfg.destination_dir)
             .to_path_buf();
-        let entry = plan_map.entry(rel_dir.clone()).or_insert_with(|| FolderPlanEntry {
-            relative_dir: rel_dir,
-            full_path: full_dir,
-            will_create,
-            item_count: 0,
-            total_bytes: 0,
-            photo_count: 0,
-            video_count: 0,
-            file_count: 0,
-            sidecar_count: 0,
-            sample_files: Vec::new(),
-        });
-        entry.item_count += 1;
-        entry.total_bytes = entry.total_bytes.saturating_add(item.size);
-        record_sample_file(&mut entry.sample_files, item.name.clone(), item.size);
-        match item.kind {
-            MediaKind::Photo => entry.photo_count += 1,
-            MediaKind::Video => entry.video_count += 1,
-            MediaKind::File => entry.file_count += 1,
-            MediaKind::Sidecar => entry.sidecar_count += 1,
-        }
+        record_folder_plan_entry(&mut plan_map, rel_dir, full_dir, will_create, item);
 
         new_items.push(item.clone());
     }
@@ -495,20 +624,11 @@ pub fn build_scan_result(
     // Sort so original media files are processed & deleted BEFORE edited renditions (IMG_E*) and .AAE sidecars.
     // iOS PTP deletes edited triples cleanly when the original asset is deleted first.
     new_items.sort_by_key(|i| {
-        let upper = i.name.to_ascii_uppercase();
-        let rank = if upper.ends_with(".AAE") || upper.ends_with(".XMP") {
-            2u8
-        } else if upper.contains("_E")
-            || (upper.len() > 5
-                && upper.as_bytes()[4] == b'E'
-                && upper.as_bytes()[..4].iter().all(|b| b.is_ascii_alphabetic())
-                && upper.as_bytes()[5].is_ascii_digit())
-        {
-            1u8
-        } else {
-            0u8
-        };
-        (rank, i.created_at.timestamp(), i.name.clone())
+        (
+            delete_sort_rank(&i.name),
+            i.created_at.timestamp(),
+            i.name.clone(),
+        )
     });
 
     let mut folder_plan: Vec<FolderPlanEntry> = plan_map.into_values().collect();
@@ -521,13 +641,37 @@ pub fn build_scan_result(
     res.new_items = new_items;
 
     if let Some(free) = dest_free {
-        if res.total_new_bytes > 0 && res.total_new_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free {
+        if res.total_new_bytes > 0
+            && res.total_new_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free
+        {
             res.warning = Some(format!(
                 "Low disk space on destination drive: {} needed, only {} free.",
                 format_bytes(res.total_new_bytes),
                 format_bytes(free)
             ));
         }
+    }
+    if res.warning.is_none() && dev.read_only && cfg.mode == TransferMode::MoveAndFreeSpace {
+        res.warning = Some(
+            "iPhone opened in read-only mode. Copies will succeed, but Move & Free Space may be unable to delete originals — try reconnecting USB."
+                .to_string(),
+        );
+    }
+    if res.warning.is_none()
+        && dev.storage_total_bytes > 0
+        && dev.storage_free_bytes < LOW_IPHONE_FREE_BYTES
+        && !res.new_items.is_empty()
+    {
+        res.warning = Some(format!(
+            "iPhone is almost full ({} free) — USB copies can stall or disconnect. Free ~1 GB first or move a smaller batch.",
+            format_bytes(dev.storage_free_bytes)
+        ));
+    }
+    if res.warning.is_none() && res.zero_byte_count > 0 {
+        res.warning = Some(format!(
+            "{} zero-byte item(s) detected (possible iCloud placeholder or incomplete file) — JustMoveIt will never auto-delete 0-byte items.",
+            res.zero_byte_count
+        ));
     }
 
     res
@@ -600,6 +744,8 @@ pub fn execute_transfer(
         elapsed_secs: 0.0,
         peak_bytes_per_sec: 0.0,
         created_folder_names: Vec::new(),
+        transcode_detected: false,
+        slow_transfer: false,
     };
 
     if let Err(e) = fs::create_dir_all(&cfg.destination_dir) {
@@ -637,19 +783,52 @@ pub fn execute_transfer(
     let _ = cleanup_stale_staging_parts(&staging_dir);
 
     // Dedicated background verifier thread: extracts EXIF/MP4 date, atomically moves into sorted folder,
-    // and runs full disk readback SHA-256 verification CONCURRENTLY while USB reads the next file!
+    // and runs full disk readback SHA-256 verification (required in Move mode) CONCURRENTLY while USB reads!
     let (verify_tx, verify_rx) = mpsc::sync_channel::<StagedItemJob>(6);
     let (done_tx, done_rx) = mpsc::channel::<VerifiedItemOutcome>();
     let verifier_dest_dir = cfg.destination_dir.clone();
     let verifier_layout = cfg.folder_layout;
     let verifier_archive = archive_index.clone();
+    let verifier_need_readback = cfg.mode == TransferMode::MoveAndFreeSpace;
+    type ResolvedDateMap = Arc<Mutex<HashMap<(String, String), DateTime<Utc>>>>;
+    let resolved_dates: ResolvedDateMap = Arc::new(Mutex::new(HashMap::new()));
+    let verifier_dates = Arc::clone(&resolved_dates);
     let verifier_handle = thread::spawn(move || {
         let mut read_buf = vec![0u8; IO_BUF_SIZE];
         while let Ok(job) = verify_rx.recv() {
+            let folder_key = job.item.relative_folder.to_ascii_lowercase();
+            let stem_key = file_stem_lower(&job.item.name);
+
             let true_date = if job.item.kind == MediaKind::Sidecar {
-                job.initial_date
+                // Share sibling photo/video's exact resolved EXIF date so `.AAE`/`.XMP` never split months!
+                stem_key
+                    .as_deref()
+                    .and_then(|st| {
+                        let norm = normalize_iphone_stem(st);
+                        verifier_dates.lock().ok().and_then(|map| {
+                            map.get(&(folder_key.clone(), st.to_string()))
+                                .or_else(|| map.get(&(folder_key.clone(), norm)))
+                                .copied()
+                        })
+                    })
+                    .unwrap_or(job.initial_date)
             } else {
-                extract_media_date_for_name(&job.part_path, &job.item.name, job.initial_date)
+                let extracted =
+                    extract_media_date_for_name(&job.part_path, &job.item.name, job.initial_date);
+                if matches!(job.item.kind, MediaKind::Photo | MediaKind::Video) {
+                    if let Some(st) = &stem_key {
+                        let norm = normalize_iphone_stem(st);
+                        if let Ok(mut map) = verifier_dates.lock() {
+                            if job.item.kind == MediaKind::Photo
+                                || !map.contains_key(&(folder_key.clone(), st.clone()))
+                            {
+                                map.insert((folder_key.clone(), st.clone()), extracted);
+                                map.insert((folder_key.clone(), norm), extracted);
+                            }
+                        }
+                    }
+                }
+                extracted
             };
 
             let (desired_path, _, _) = resolve_item_destination(
@@ -711,11 +890,8 @@ pub fn execute_transfer(
                         });
                         continue;
                     }
-                    let secs = true_date.timestamp().max(0) as u64;
-                    if let Some(sys_t) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) {
-                        if let Ok(f) = fs::OpenOptions::new().write(true).open(&target) {
-                            let _ = f.set_times(FileTimes::new().set_modified(sys_t));
-                        }
+                    if true_date != job.initial_date {
+                        set_file_modified_time(&target, true_date);
                     }
                     copied_new = true;
                     target
@@ -742,26 +918,46 @@ pub fn execute_transfer(
                 }
             };
 
-            let (verified_ok, issue) = match sha256_file_with_buf(&final_path, &mut read_buf) {
-                Ok((disk_size, disk_sha))
-                    if disk_size == job.written_bytes && disk_sha == job.expected_sha =>
-                {
-                    (true, None)
+            let (verified_ok, issue) = if verifier_need_readback {
+                match sha256_file_with_buf(&final_path, &mut read_buf) {
+                    Ok((disk_size, disk_sha))
+                        if disk_size == job.written_bytes && disk_sha == job.expected_sha =>
+                    {
+                        (true, None)
+                    }
+                    Ok((disk_size, _)) => (
+                        false,
+                        Some(format!(
+                            "{}: disk verification mismatch (size {disk_size} vs {}); original kept safely on iPhone",
+                            job.item.name, job.written_bytes
+                        )),
+                    ),
+                    Err(e) => (
+                        false,
+                        Some(format!(
+                            "{}: disk verification failed ({e}); original kept safely on iPhone",
+                            job.item.name
+                        )),
+                    ),
                 }
-                Ok((disk_size, _)) => (
-                    false,
-                    Some(format!(
-                        "{}: disk verification mismatch (size {disk_size} vs {}); original kept safely on iPhone",
-                        job.item.name, job.written_bytes
-                    )),
-                ),
-                Err(e) => (
-                    false,
-                    Some(format!(
-                        "{}: disk verification failed ({e}); original kept safely on iPhone",
-                        job.item.name
-                    )),
-                ),
+            } else {
+                // BackupOnly: stream SHA-256 already computed in HashingWriter; verify final size on disk
+                match fs::metadata(&final_path) {
+                    Ok(meta) if meta.len() == job.written_bytes => (true, None),
+                    Ok(meta) => (
+                        false,
+                        Some(format!(
+                            "{}: saved size mismatch ({} vs {})",
+                            job.item.name,
+                            meta.len(),
+                            job.written_bytes
+                        )),
+                    ),
+                    Err(e) => (
+                        false,
+                        Some(format!("{}: saved file check failed ({e})", job.item.name)),
+                    ),
+                }
             };
 
             let _ = done_tx.send(VerifiedItemOutcome {
@@ -781,6 +977,9 @@ pub fn execute_transfer(
     let mut pending_deletes: Vec<PendingDelete> = Vec::with_capacity(DELETE_BATCH_SIZE);
     let mut deletes_since_reopen: usize = 0;
     let mut fast_verify_buf = vec![0u8; IO_BUF_SIZE];
+    let mut in_flight_verify: usize = 0;
+    let mut last_rank: u8 = 0;
+    let mut transcode_mismatches: usize = 0;
 
     let apply_verified_outcome = |out: VerifiedItemOutcome,
                                   summary: &mut TransferSummary,
@@ -821,8 +1020,9 @@ pub fn execute_transfer(
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        // Always record verified backup immediately (deleted_from_device=false until batch delete succeeds)
-        let _ = manifest.record_synced(ManifestEntry {
+        // Always record verified backup immediately (deleted_from_device=false until batch delete succeeds).
+        // If persisting to manifest fails, NEVER delete the original from the iPhone!
+        if let Err(e) = manifest.record_synced(ManifestEntry {
             device_id: device_id.to_string(),
             persistent_id: out.item.persistent_id.clone(),
             name: out.item.name.clone(),
@@ -832,9 +1032,33 @@ pub fn execute_transfer(
             dest_path: dest_str.clone(),
             deleted_from_device: false,
             synced_at: Utc::now(),
-        });
+        }) {
+            summary.delete_failed_count += usize::from(mode == TransferMode::MoveAndFreeSpace);
+            summary.issues.push(format!(
+                "{}: backed up safely, but manifest write failed ({e}); original kept safely on iPhone",
+                out.item.name
+            ));
+            return;
+        }
 
         if mode == TransferMode::MoveAndFreeSpace {
+            // Never auto-delete 0-byte files (possible iCloud placeholder or broken WPD stream)
+            if out.written_bytes == 0 {
+                summary.delete_failed_count += 1;
+                summary.issues.push(format!(
+                    "{}: 0-byte file (possible iCloud placeholder or empty stream); kept safely on iPhone",
+                    out.item.name
+                ));
+                return;
+            }
+            if !out.item.can_delete {
+                summary.delete_failed_count += 1;
+                summary.issues.push(format!(
+                    "{}: backed up safely, but marked read-only on iPhone (cannot delete)",
+                    out.item.name
+                ));
+                return;
+            }
             pending_deletes.push(PendingDelete {
                 item: out.item,
                 written_bytes: out.written_bytes,
@@ -854,8 +1078,16 @@ pub fn execute_transfer(
         if pending.is_empty() {
             return;
         }
-        // Flush manifest to disk BEFORE deleting anything from iPhone
-        let _ = manifest.flush();
+        // Durably flush manifest to storage BEFORE deleting anything permanently from iPhone!
+        if let Err(e) = manifest.flush() {
+            let skipped = pending.len();
+            summary.delete_failed_count += skipped;
+            summary.issues.push(format!(
+                "Manifest could not be flushed to disk ({e}); kept {skipped} item(s) safely on iPhone"
+            ));
+            pending.clear();
+            return;
+        }
 
         let ids: Vec<String> = pending.iter().map(|p| p.item.object_id.clone()).collect();
         let results = backend.delete_items_batch(device_id, &ids);
@@ -874,17 +1106,22 @@ pub fn execute_transfer(
                     summary.deleted_count += 1;
                     summary.bytes_freed = summary.bytes_freed.saturating_add(pd.written_bytes);
                     *deletes_since_reopen += 1;
-                    let _ = manifest.record_synced(ManifestEntry {
+                    if let Err(e) = manifest.record_synced(ManifestEntry {
                         device_id: device_id.to_string(),
                         persistent_id: pd.item.persistent_id,
-                        name: pd.item.name,
+                        name: pd.item.name.clone(),
                         size: pd.written_bytes,
                         created_ts: pd.item.created_at.timestamp(),
                         sha256: pd.expected_sha,
                         dest_path: pd.dest_path,
                         deleted_from_device: true,
                         synced_at: Utc::now(),
-                    });
+                    }) {
+                        summary.issues.push(format!(
+                            "{}: freed from iPhone, but manifest update failed ({e})",
+                            pd.item.name
+                        ));
+                    }
                 }
                 Err(e) => {
                     summary.delete_failed_count += 1;
@@ -910,8 +1147,35 @@ pub fn execute_transfer(
             break;
         }
 
+        // Strict rank barrier: when moving from originals (rank 0) -> edited renditions (rank 1) -> sidecars (rank 2),
+        // wait for all in-flight verifications of the lower rank so:
+        // 1) `.AAE` sidecars inherit exact extracted EXIF dates from their photos, and
+        // 2) edited/sidecar fast-path deletes NEVER jump ahead of original assets in `pending_deletes`!
+        let cur_rank = delete_sort_rank(&item.name);
+        if cur_rank > last_rank {
+            while in_flight_verify > 0 {
+                match done_rx.recv() {
+                    Ok(out) => {
+                        in_flight_verify -= 1;
+                        apply_verified_outcome(
+                            out,
+                            &mut summary,
+                            &mut created_dirs,
+                            manifest,
+                            &mut pending_deletes,
+                            &device.id,
+                            cfg.mode,
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }
+            last_rank = cur_rank;
+        }
+
         // Non-blocking drain of completed background verifications
         while let Ok(out) = done_rx.try_recv() {
+            in_flight_verify = in_flight_verify.saturating_sub(1);
             apply_verified_outcome(
                 out,
                 &mut summary,
@@ -962,21 +1226,22 @@ pub fn execute_transfer(
         );
 
         let safe_name = sanitize_filename(&item.name);
-        let part_path = staging_dir.join(format!(".{safe_name}.{idx}.jmi-part"));
+        let part_path = staging_dir.join(format!(".{idx:06}.jmi-part"));
 
         // Fast path for MoveAndFreeSpace: if an earlier run already copied & SHA-256 verified this exact file
         // to disk, verify the existing PC copy on SSD without re-downloading over USB, then queue for batch delete!
-        if cfg.mode == TransferMode::MoveAndFreeSpace {
+        if cfg.mode == TransferMode::MoveAndFreeSpace && item.size > 0 && item.can_delete {
             if let Some(prev) = manifest.find_existing(item).cloned() {
                 let prev_path = PathBuf::from(&prev.dest_path);
                 if !prev.sha256.is_empty()
+                    && prev.size > 0
                     && prev_path.exists()
-                    && (item.size == 0 || prev.size == item.size)
+                    && prev.size == item.size
                 {
-                    if let Ok((disk_size, disk_sha)) =
-                        sha256_file_with_buf(&prev_path, &mut fast_verify_buf)
-                    {
-                        if disk_size == prev.size && disk_sha == prev.sha256 {
+                    match sha256_file_with_buf_cancel(&prev_path, &mut fast_verify_buf, cancel) {
+                        Ok((disk_size, disk_sha))
+                            if disk_size == prev.size && disk_sha == prev.sha256 =>
+                        {
                             bytes_done_overall = bytes_done_overall.saturating_add(disk_size);
                             let safe_total = total_bytes.max(bytes_done_overall);
                             summary.skipped_count += 1;
@@ -1005,6 +1270,11 @@ pub fn execute_transfer(
                             });
                             continue;
                         }
+                        Err(e) if e == "Cancelled by user" => {
+                            summary.cancelled = true;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1086,6 +1356,7 @@ pub fn execute_transfer(
                         if written < item.size {
                             let _ = f.set_len(written);
                         }
+                        set_open_file_modified_time(&f, initial_date);
                         if need_fsync {
                             if let Err(e) = f.sync_all() {
                                 let _ = fs::remove_file(&part_path);
@@ -1094,15 +1365,33 @@ pub fn execute_transfer(
                         }
                         drop(f);
                         if item.size > 0 && written != item.size {
-                            let _ = fs::remove_file(&part_path);
-                            let err = format!(
-                                "Incomplete transfer (expected {} bytes, got {})",
-                                item.size, written
+                            let is_transcode = detect_ios_transcode_mismatch(
+                                &part_path,
+                                &safe_name,
+                                item.size,
+                                written,
                             );
+                            let _ = fs::remove_file(&part_path);
+                            if is_transcode {
+                                summary.transcode_detected = true;
+                                break Err(format!(
+                                    "iPhone converted file during copy (expected {} B, got {} B). On iPhone: Settings → Photos → Transfer to Mac or PC → Keep Originals.",
+                                    item.size, written
+                                ));
+                            }
                             if attempt < 2 && !cancel.load(Ordering::Relaxed) {
                                 continue;
                             }
-                            break Err(err);
+                            if written > 0 {
+                                transcode_mismatches += 1;
+                                if transcode_mismatches >= 2 {
+                                    summary.transcode_detected = true;
+                                }
+                            }
+                            break Err(format!(
+                                "Incomplete transfer (expected {} bytes, got {})",
+                                item.size, written
+                            ));
                         }
                         break Ok((written, sha));
                     }
@@ -1143,24 +1432,30 @@ pub fn execute_transfer(
         // Hand off staged file to the background verifier thread so USB can immediately read the next file!
         let job = StagedItemJob {
             item: item.clone(),
-            part_path,
+            part_path: part_path.clone(),
             eff_cat,
             initial_date,
             written_bytes,
             expected_sha,
         };
         if verify_tx.send(job).is_err() {
+            let _ = fs::remove_file(&part_path);
             summary.failed_count += 1;
             summary
                 .issues
                 .push(format!("{}: verifier worker stopped unexpectedly", item.name));
             break;
         }
+        in_flight_verify += 1;
     }
 
     // Close verifier input channel and drain all remaining in-flight background verifications
     drop(verify_tx);
-    let _ = verifier_handle.join();
+    if verifier_handle.join().is_err() {
+        summary
+            .issues
+            .push("Background verifier stopped unexpectedly; unverified files were kept safely on iPhone.".to_string());
+    }
     while let Ok(out) = done_rx.recv() {
         apply_verified_outcome(
             out,
@@ -1210,6 +1505,10 @@ pub fn execute_transfer(
     summary.created_folder_names.sort();
     summary.elapsed_secs = started_at.elapsed().as_secs_f64();
     summary.peak_bytes_per_sec = peak_speed_bps;
+    summary.slow_transfer = (summary.copied_count >= 50
+        || summary.bytes_copied >= 250 * 1024 * 1024)
+        && summary.elapsed_secs >= 10.0
+        && (summary.bytes_copied as f64 / summary.elapsed_secs) < 8.0 * 1024.0 * 1024.0;
     summary.finished_at = Utc::now();
 
     if summary.copied_count > 0 || summary.deleted_count > 0 {
@@ -1267,6 +1566,7 @@ pub enum WorkerEvent {
     Progress(TransferProgress),
     TransferFinished(TransferSummary),
     ManifestCompacted(Result<usize, String>),
+    ManifestReset(Result<(), String>),
     ManifestStats {
         total_synced_items: usize,
         total_copied_bytes: u64,
@@ -1329,6 +1629,7 @@ impl WorkerHandle {
             let mut preferred_id: Option<String> = None;
             let mut last_device_ids: Vec<String> = Vec::new();
             let mut last_device_locked = false;
+            let mut last_locked_probe = Instant::now();
             let mut cached_scan: Option<(Vec<DeviceInfo>, Option<DeviceInfo>, Vec<DeviceItem>)> =
                 None;
 
@@ -1538,8 +1839,9 @@ impl WorkerHandle {
                             }
                             WorkerCommand::ResetManifest { config } => {
                                 active_config = config;
-                                let _ = manifest.reset_sync_memory();
+                                let res = manifest.reset_sync_memory();
                                 emit_stats(&manifest);
+                                emit(WorkerEvent::ManifestReset(res));
                                 if let Some((devs, dev, items)) = &cached_scan {
                                     let scan = build_scan_result(
                                         devs.clone(),
@@ -1578,7 +1880,12 @@ impl WorkerHandle {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Ok(devices) = backend.list_devices() {
                             let new_ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
-                            if new_ids != last_device_ids || (last_device_locked && !devices.is_empty()) {
+                            let devices_changed = new_ids != last_device_ids;
+                            let locked_retry_due = last_device_locked
+                                && !devices.is_empty()
+                                && last_locked_probe.elapsed() >= Duration::from_secs(12);
+                            if devices_changed || locked_retry_due {
+                                last_locked_probe = Instant::now();
                                 run_scan(
                                     &mut backend,
                                     &preferred_id,

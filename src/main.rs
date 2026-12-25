@@ -21,6 +21,7 @@ fn main() {
                 | "-v"
                 | "--diagnose"
                 | "--audit"
+                | "--verify"
                 | "--sync-now"
                 | "--install"
                 | "--uninstall"
@@ -54,11 +55,13 @@ fn main() {
                            --uninstall            Remove per-user Start Menu shortcut & registry entry\n\
                            --diagnose             Print connected WPD iPhone & archive diagnostics\n\
                            --audit                Scan archive for exact SHA-256 duplicates\n\
+                           --verify               Verify every file in sync manifest on disk (size check; pass --deep for SHA-256)\n\
                            --sync-now             Run a headless USB transfer using saved settings\n\
                            --tab <name>           Open tab (usb, wifi, organize, activity, settings)\n\
                            --start-wifi           Auto-start Wi-Fi Files Drop server on launch\n\
                            --pc-source <dir>      Preload a PC folder in Organize PC\n\
                            --mock-device <dir>    Simulate an iPhone from a local folder\n\
+                           --window-size <WxH>    Override initial window size (e.g. 1280x800)\n\
                            --data-dir <dir>       Override app config/manifest directory",
                     install::APP_VERSION
                 );
@@ -74,6 +77,11 @@ fn main() {
             }
             "--audit" => {
                 run_audit(&data_dir);
+                return;
+            }
+            "--verify" => {
+                let deep = args.iter().any(|a| a == "--deep");
+                run_verify(&data_dir, deep);
                 return;
             }
             "--sync-now" => {
@@ -169,7 +177,7 @@ fn main() {
         ..Default::default()
     };
 
-    let _ = eframe::run_native(
+    if let Err(e) = eframe::run_native(
         "JustMoveIt",
         options,
         Box::new(move |cc| {
@@ -182,7 +190,29 @@ fn main() {
                 initial_pc_source,
             )))
         }),
-    );
+    ) {
+        eprintln!("JustMoveIt failed to start: {e}");
+        #[cfg(windows)]
+        unsafe {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+            let title: Vec<u16> = "JustMoveIt\0".encode_utf16().collect();
+            let msg: Vec<u16> = std::ffi::OsStr::new(&format!(
+                "JustMoveIt could not initialize its window:\n\n{e}"
+            ))
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        std::process::exit(1);
+    }
 }
 
 fn run_diagnose(data_dir: &std::path::Path) {
@@ -407,6 +437,41 @@ fn run_cli_sync(data_dir: &std::path::Path) {
         for iss in summary.issues.iter().take(10) {
             println!("  ISSUE: {iss}");
         }
+        if summary.failed_count > 0 || summary.delete_failed_count > 0 {
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_verify(data_dir: &std::path::Path, deep: bool) {
+    use justmoveit::manifest::{verify_archive_entries, SyncManifest};
+    use std::sync::atomic::AtomicBool;
+
+    let manifest = SyncManifest::load(data_dir);
+    let entries = manifest.entries();
+    if entries.is_empty() {
+        println!("Sync manifest is empty — run a backup first.");
+        return;
+    }
+    println!(
+        "Verifying {} manifest entries ({})...",
+        entries.len(),
+        if deep { "full SHA-256" } else { "existence + byte size" }
+    );
+    let cancel = AtomicBool::new(false);
+    let res = verify_archive_entries(&entries, deep, &cancel, &mut |_| {});
+    println!(
+        "Result: {} intact · {} missing · {} changed",
+        res.intact_count, res.missing_count, res.changed_count
+    );
+    for m in &res.missing_samples {
+        println!("  MISSING: {m}");
+    }
+    for c in &res.changed_samples {
+        println!("  CHANGED: {c}");
+    }
+    if res.missing_count > 0 || res.changed_count > 0 {
+        std::process::exit(1);
     }
 }
 

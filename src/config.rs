@@ -63,12 +63,7 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 pub fn default_backup_dir() -> PathBuf {
-    // Auto-detect existing personal iPhone archive if present
-    let personal_archive = Path::new(r"D:\My Iphone Archive\Personal");
-    if personal_archive.exists() {
-        return personal_archive.to_path_buf();
-    }
-    // Otherwise prefer D:\JustMoveIt Backup when D: drive exists
+    // Prefer D:\JustMoveIt Backup when a secondary D: data drive exists
     let d_root = Path::new("D:\\");
     if d_root.exists() {
         return PathBuf::from("D:\\JustMoveIt Backup");
@@ -85,20 +80,31 @@ pub fn default_backup_dir() -> PathBuf {
 
 impl AppConfig {
     pub fn load(data_dir: &Path) -> Self {
+        Self::load_with_warning(data_dir).0
+    }
+
+    pub fn load_with_warning(data_dir: &Path) -> (Self, Option<String>) {
         let path = data_dir.join("config.json");
         let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
+            return (Self::default(), None);
         };
         let clean = raw.trim_start_matches('\u{feff}');
-        let mut cfg: Self = serde_json::from_str(clean).unwrap_or_default();
-        // One-time upgrade from v1.x light default to v1.2 OLED dark theme
-        if cfg.ui_version < 2 {
-            cfg.dark_mode = true;
-            cfg.ui_version = 2;
-        }
+        let mut warning = None;
+        let mut cfg: Self = match serde_json::from_str(clean) {
+            Ok(c) => c,
+            Err(e) => {
+                // Back up the unreadable config so user settings aren't silently lost on next save
+                let backup = data_dir.join("config.json.corrupt");
+                let _ = fs::copy(&path, &backup);
+                warning = Some(format!(
+                    "Settings file was unreadable ({e}); backed up to config.json.corrupt and restored defaults."
+                ));
+                Self::default()
+            }
+        };
         let current = cfg.destination_dir.clone();
         cfg.record_destination(current);
-        cfg
+        (cfg, warning)
     }
 
     /// Returns clamped persisted window dimensions (defaults to `1060 x 700` when unset).
@@ -119,15 +125,10 @@ impl AppConfig {
     }
 
     pub fn save(&self, data_dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(data_dir)
-            .map_err(|e| format!("Failed to create app data folder: {e}"))?;
         let path = data_dir.join("config.json");
-        let tmp = data_dir.join("config.json.tmp");
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-        fs::write(&tmp, body).map_err(|e| format!("Failed to write settings: {e}"))?;
-        fs::rename(&tmp, &path).map_err(|e| format!("Failed to commit settings: {e}"))?;
-        Ok(())
+        crate::system::atomic_write_file(&path, body.as_bytes())
     }
 }
 
@@ -164,10 +165,12 @@ mod tests {
         assert!(bom_loaded.dark_mode);
         assert_eq!(bom_loaded.mode, TransferMode::BackupOnly);
 
-        // Corrupt JSON falls back cleanly without panicking
+        // Corrupt JSON falls back cleanly AND backs up to config.json.corrupt
         fs::write(tmp.path().join("config.json"), "{not-json").unwrap();
-        let fallback = AppConfig::load(tmp.path());
+        let (fallback, warn) = AppConfig::load_with_warning(tmp.path());
         assert_eq!(fallback.mode, TransferMode::MoveAndFreeSpace);
+        assert!(warn.is_some());
+        assert!(tmp.path().join("config.json.corrupt").exists());
 
         // Recent destinations dedupes case-insensitively and caps at 5
         let mut rec = AppConfig::default();
