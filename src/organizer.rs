@@ -1,8 +1,9 @@
 use crate::archive::{extract_media_date, ArchiveIndex};
 use crate::config::AppConfig;
 use crate::engine::{
-    build_sidecar_pair_map, effective_category_and_date, item_enabled, resolve_item_destination,
-    resolve_unique_or_identical_with_buf, sha256_file_with_buf, DestResolution, SpeedMeter,
+    build_sidecar_pair_map, effective_category_and_date, item_enabled, record_sample_file,
+    resolve_item_destination, resolve_unique_or_identical_with_buf, sha256_file_with_buf,
+    DestResolution, SpeedMeter,
 };
 use crate::manifest::SyncManifest;
 use crate::model::{
@@ -155,9 +156,11 @@ pub fn scan_local_folder_with_progress(
             video_count: 0,
             file_count: 0,
             sidecar_count: 0,
+            sample_files: Vec::new(),
         });
         entry.item_count += 1;
         entry.total_bytes = entry.total_bytes.saturating_add(item.size);
+        record_sample_file(&mut entry.sample_files, item.name.clone(), item.size);
         match item.kind {
             MediaKind::Photo => entry.photo_count += 1,
             MediaKind::Video => entry.video_count += 1,
@@ -302,7 +305,9 @@ pub fn execute_local_organize(
 ) -> TransferSummary {
     let total_items = plan.items.len();
     let total_bytes = plan.total_bytes;
+    let started_at = Instant::now();
     let mut speed_meter = SpeedMeter::new();
+    let mut peak_speed_bps: f64 = 0.0;
     let mut io_buf = vec![0u8; 1024 * 1024];
     let _awake = if cfg.keep_awake {
         Some(KeepAwakeGuard::acquire())
@@ -331,6 +336,9 @@ pub fn execute_local_organize(
         destination: cfg.destination_dir.clone(),
         issues: Vec::new(),
         finished_at: Utc::now(),
+        elapsed_secs: 0.0,
+        peak_bytes_per_sec: 0.0,
+        created_folder_names: Vec::new(),
     };
 
     const DISK_SPACE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
@@ -361,6 +369,7 @@ pub fn execute_local_organize(
         }
 
         let live_spd = speed_meter.record(bytes_done);
+        peak_speed_bps = peak_speed_bps.max(live_spd);
         on_progress(TransferProgress {
             current_index: idx + 1,
             total_items,
@@ -388,6 +397,11 @@ pub fn execute_local_organize(
         }
         if !existed && created_dirs.insert(parent.to_path_buf()) {
             summary.folders_created += 1;
+            let rel = parent
+                .strip_prefix(&summary.destination)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| parent.to_string_lossy().to_string());
+            summary.created_folder_names.push(rel);
         }
 
         let (src_size, src_sha) = match sha256_file_with_buf(&item.source_path, &mut io_buf) {
@@ -518,6 +532,9 @@ pub fn execute_local_organize(
         prune_empty_source_subdirs(&plan.source_dir, &touched_source_dirs);
     }
 
+    summary.created_folder_names.sort();
+    summary.elapsed_secs = started_at.elapsed().as_secs_f64();
+    summary.peak_bytes_per_sec = peak_speed_bps;
     summary.finished_at = Utc::now();
     if summary.copied_count > 0 || summary.deleted_count > 0 {
         let _ = SyncManifest::append_activity(

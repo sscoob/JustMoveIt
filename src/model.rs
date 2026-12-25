@@ -311,6 +311,8 @@ pub struct FolderPlanEntry {
     pub video_count: usize,
     pub file_count: usize,
     pub sidecar_count: usize,
+    /// Top largest files (filename, bytes) landing in this folder, for the expandable preview inspector.
+    pub sample_files: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -326,6 +328,9 @@ pub struct ScanResult {
     pub video_count: usize,
     pub file_count: usize,
     pub sidecar_count: usize,
+    pub photo_bytes: u64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
     pub total_new_bytes: u64,
     pub folder_plan: Vec<FolderPlanEntry>,
     pub new_folders_count: usize,
@@ -364,6 +369,9 @@ pub struct TransferSummary {
     pub destination: PathBuf,
     pub issues: Vec<String>,
     pub finished_at: DateTime<Utc>,
+    pub elapsed_secs: f64,
+    pub peak_bytes_per_sec: f64,
+    pub created_folder_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +413,24 @@ pub fn format_eta(seconds: f64) -> String {
         format!("{}m {}s left", s / 60, s % 60)
     } else {
         format!("{}h {}m left", s / 3600, (s % 3600) / 60)
+    }
+}
+
+pub fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "0s".to_string();
+    }
+    if seconds < 1.0 {
+        return "< 1s".to_string();
+    }
+    if seconds < 60.0 {
+        return format!("{seconds:.1}s");
+    }
+    let s = seconds.round() as u64;
+    if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
     }
 }
 
@@ -524,5 +550,13 @@ mod tests {
         assert!(!AgeFilter::OlderThan30Days.matches(recent, now));
         assert!(AgeFilter::OlderThan90Days.matches(old, now));
         assert!(!AgeFilter::OlderThan90Days.matches(recent, now));
+    }
+
+    #[test]
+    fn formats_durations_cleanly() {
+        assert_eq!(format_duration(0.3), "< 1s");
+        assert_eq!(format_duration(12.44), "12.4s");
+        assert_eq!(format_duration(138.0), "2m 18s");
+        assert_eq!(format_duration(3725.0), "1h 02m");
     }
 }

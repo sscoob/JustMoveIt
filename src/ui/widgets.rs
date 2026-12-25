@@ -1,7 +1,10 @@
+use crate::archive::ArchiveMonthStat;
+use crate::model::format_bytes;
 use eframe::egui::{
-    self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, RichText,
-    Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
+use std::path::PathBuf;
 
 /// OLED Hardware-Instrument color palette inspired by tactile telemetry widgets.
 #[derive(Clone, Copy)]
@@ -92,7 +95,7 @@ pub fn inset_panel(pal: &Palette) -> Frame {
 }
 
 /// Renders the signature OLED card header row with an LED status dot, uppercase micro-label,
-/// and right-aligned `•••` hardware dots or badge.
+/// right-aligned `•••` hardware dots or badge, and a clean inset bottom instrument divider.
 pub fn card_header(
     ui: &mut Ui,
     pal: &Palette,
@@ -100,17 +103,8 @@ pub fn card_header(
     title: &str,
     right_badge: Option<(&str, Color32)>,
 ) {
-    let rim = ui.next_widget_position() - Vec2::new(0.0, 11.5);
-    let p = ui.painter();
-    p.hline(
-        rim.x..=rim.x + ui.available_width(),
-        rim.y,
-        Stroke::new(1.0_f32, pal.border_hi),
-    );
-    p.line_segment(
-        [rim, rim + Vec2::new(28.0, 0.0)],
-        Stroke::new(2.0_f32, dot_color.unwrap_or(pal.border_hi)),
-    );
+    let start_x = ui.cursor().min.x;
+    let width = ui.available_width();
     ui.horizontal(|ui| {
         if let Some(col) = dot_color {
             paint_led_dot(ui, col, pal.dark);
@@ -118,7 +112,7 @@ pub fn card_header(
         }
         ui.label(
             RichText::new(title.to_ascii_uppercase())
-                .size(11.5)
+                .size(11.0)
                 .strong()
                 .color(pal.muted),
         );
@@ -131,6 +125,21 @@ pub fn card_header(
             }
         });
     });
+    // Crisp inset instrument hairline right under the header (never touches the 18px outer corners)
+    let y = ui.cursor().min.y + 1.0;
+    let p = ui.painter();
+    p.hline(
+        start_x..=(start_x + width),
+        y,
+        Stroke::new(1.0_f32, pal.border),
+    );
+    if let Some(col) = dot_color {
+        p.line_segment(
+            [Pos2::new(start_x, y), Pos2::new(start_x + 34.0, y)],
+            Stroke::new(1.8_f32, col),
+        );
+    }
+    ui.add_space(4.0);
 }
 
 /// Glowing hardware LED dot (inspired by Recording & Bluetooth indicators).
@@ -319,6 +328,555 @@ pub fn paint_instrument_bar(
     }
 }
 
+/// Precision ruler-ticked iPhone Storage gauge with live Before -> After reclaim projection.
+/// In `Move & Free Space` mode when `reclaim_bytes > 0`, highlights the space about to be freed
+/// in glowing neon signal-green with diagonal precision hatching.
+pub fn paint_storage_reclaim_bar(
+    ui: &mut Ui,
+    total_bytes: u64,
+    free_bytes: u64,
+    reclaim_bytes: u64,
+    pal: &Palette,
+) {
+    if total_bytes == 0 {
+        return;
+    }
+    let used = total_bytes.saturating_sub(free_bytes);
+    let reclaim = reclaim_bytes.min(used);
+    let after_used = used.saturating_sub(reclaim);
+    let after_free = free_bytes.saturating_add(reclaim).min(total_bytes);
+
+    let used_ratio = (used as f32 / total_bytes as f32).clamp(0.0, 1.0);
+    let after_ratio = (after_used as f32 / total_bytes as f32).clamp(0.0, 1.0);
+
+    let used_col = if after_ratio > 0.88 {
+        pal.danger
+    } else if after_ratio > 0.72 {
+        pal.orange
+    } else if reclaim > 0 {
+        if pal.dark {
+            Color32::from_rgb(122, 128, 142)
+        } else {
+            Color32::from_rgb(108, 114, 128)
+        }
+    } else {
+        pal.accent
+    };
+
+    // Status row above the ruler track (monospace tabular readouts)
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if reclaim > 0 {
+                ui.label(
+                    RichText::new(format!("(+{} FREED)", format_bytes(reclaim)))
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(pal.accent),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} → {} FREE",
+                        format_bytes(free_bytes),
+                        format_bytes(after_free)
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.ink),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!("{} FREE", format_bytes(free_bytes)))
+                        .monospace()
+                        .size(11.0)
+                        .strong()
+                        .color(pal.ink),
+                );
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "STORAGE  {} / {}",
+                            format_bytes(used),
+                            format_bytes(total_bytes)
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.muted),
+                    )
+                    .truncate(),
+                );
+            });
+        });
+    });
+
+    let w = ui.available_width().max(1.0);
+    let track_h = 12.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, track_h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let cr = CornerRadius::same(4);
+
+    // Track well
+    p.rect_filled(rect, cr, pal.well);
+    p.rect_stroke(rect, cr, Stroke::new(1.0_f32, pal.border), StrokeKind::Inside);
+
+    // Remaining used segment (stays on iPhone)
+    let remain_w = rect.width() * after_ratio;
+    if remain_w > 1.0 {
+        let remain_rect = Rect::from_min_size(rect.min, Vec2::new(remain_w, rect.height()));
+        p.rect_filled(remain_rect, cr, used_col);
+    }
+
+    // Reclaimable space segment (glowing neon green + diagonal hatch lines)
+    let used_x = rect.min.x + rect.width() * used_ratio;
+    let remain_x = rect.min.x + remain_w;
+    if reclaim > 0 && used_x > rect.min.x + 2.0 {
+        // Ensure even small batches stay visibly highlighted (min 8px tip)
+        let vis_x0 = remain_x.min((used_x - 8.0).max(rect.min.x));
+        let reclaim_rect = Rect::from_min_max(
+            Pos2::new(vis_x0, rect.min.y),
+            Pos2::new(used_x, rect.max.y),
+        );
+        if pal.dark {
+            p.rect_filled(
+                reclaim_rect.expand(1.5),
+                cr,
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 44),
+            );
+        }
+        p.rect_filled(reclaim_rect, CornerRadius::same(3), pal.accent);
+
+        // Crisp diagonal hatch stripes across reclaim zone
+        let clipped = p.with_clip_rect(reclaim_rect.shrink(0.5));
+        let hatch_col = pal.accent_ink.gamma_multiply(0.28);
+        let mut hx = reclaim_rect.min.x - rect.height();
+        while hx < reclaim_rect.max.x + rect.height() {
+            clipped.line_segment(
+                [
+                    Pos2::new(hx, reclaim_rect.max.y),
+                    Pos2::new(hx + rect.height(), reclaim_rect.min.y),
+                ],
+                Stroke::new(1.2_f32, hatch_col),
+            );
+            hx += 6.0;
+        }
+
+        // Playhead marker separating kept vs freed storage
+        p.line_segment(
+            [
+                Pos2::new(vis_x0, rect.min.y - 1.0),
+                Pos2::new(vis_x0, rect.max.y + 1.0),
+            ],
+            Stroke::new(1.5_f32, pal.ink),
+        );
+    }
+
+    // Ruler ticks
+    let tick_spacing = 6.0_f32;
+    let count = ((rect.width() - 16.0) / tick_spacing).max(0.0) as usize;
+    let base_y = rect.center().y;
+    for i in 0..=count {
+        let x = rect.min.x + 8.0 + (i as f32) * tick_spacing;
+        if x > rect.max.x - 8.0 {
+            break;
+        }
+        let major = i % 5 == 0;
+        let half_h = if major { 3.2 } else { 1.6 };
+        let inside_fill = x <= used_x;
+        let tick_col = if inside_fill {
+            pal.accent_ink.gamma_multiply(if major { 0.55 } else { 0.30 })
+        } else if pal.dark {
+            Color32::from_rgba_unmultiplied(242, 243, 245, if major { 65 } else { 28 })
+        } else {
+            Color32::from_rgba_unmultiplied(14, 15, 18, if major { 70 } else { 30 })
+        };
+        p.line_segment(
+            [Pos2::new(x, base_y - half_h), Pos2::new(x, base_y + half_h)],
+            Stroke::new(if major { 1.2_f32 } else { 0.9_f32 }, tick_col),
+        );
+    }
+
+    if reclaim > 0 {
+        resp.on_hover_text(format!(
+            "After Move & Free Space:\nUsed: {} → {}\nFree: {} → {} (+{} freed)",
+            format_bytes(used),
+            format_bytes(after_used),
+            format_bytes(free_bytes),
+            format_bytes(after_free),
+            format_bytes(reclaim)
+        ));
+    }
+}
+
+/// Compact segmented horizontal media proportion bar (Photos green / Videos orange / Files silver).
+pub fn paint_media_mix_bar(
+    ui: &mut Ui,
+    photo_bytes: u64,
+    video_bytes: u64,
+    file_bytes: u64,
+    max_width: f32,
+    pal: &Palette,
+) {
+    let total = photo_bytes
+        .saturating_add(video_bytes)
+        .saturating_add(file_bytes);
+    if total == 0 {
+        return;
+    }
+    let w = ui.available_width().min(max_width).max(60.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 5.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    let cr = CornerRadius::same(3);
+    p.rect_filled(rect, cr, pal.well);
+
+    let file_col = if pal.dark {
+        Color32::from_rgb(186, 192, 206)
+    } else {
+        Color32::from_rgb(90, 96, 112)
+    };
+    let segments = [
+        (photo_bytes, pal.accent),
+        (video_bytes, pal.orange),
+        (file_bytes, file_col),
+    ];
+
+    let mut x = rect.min.x;
+    for (bytes, col) in segments {
+        if bytes == 0 {
+            continue;
+        }
+        let seg_w = ((bytes as f32 / total as f32) * rect.width()).max(3.0);
+        let x2 = (x + seg_w).min(rect.max.x);
+        if x2 > x {
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(x, rect.min.y), Pos2::new(x2, rect.max.y)),
+                CornerRadius::same(2),
+                col,
+            );
+            x = (x2 + 1.5).min(rect.max.x);
+        }
+    }
+
+    let mut tips = Vec::new();
+    if photo_bytes > 0 {
+        tips.push(format!("Photos: {}", format_bytes(photo_bytes)));
+    }
+    if video_bytes > 0 {
+        tips.push(format!("Videos: {}", format_bytes(video_bytes)));
+    }
+    if file_bytes > 0 {
+        tips.push(format!("Files: {}", format_bytes(file_bytes)));
+    }
+    resp.on_hover_text(tips.join("  ·  "));
+}
+
+/// 3-step OLED pipeline indicator for active transfers (`01 COPY` -> `02 SHA-256 VERIFY` -> `03 FREE SPACE`).
+pub fn paint_stage_pipeline(ui: &mut Ui, stage: &str, move_mode: bool, pal: &Palette) {
+    let active_idx = if stage.starts_with("Freeing") || stage == "Moving" {
+        2
+    } else if stage.starts_with("Verif") {
+        1
+    } else {
+        0
+    };
+    let steps: &[(&str, Color32)] = if move_mode {
+        &[
+            ("01 COPY", pal.accent),
+            ("02 SHA-256 VERIFY", pal.accent),
+            ("03 FREE SPACE", pal.orange),
+        ]
+    } else {
+        &[("01 COPY", pal.accent), ("02 SHA-256 VERIFY", pal.accent)]
+    };
+
+    ui.horizontal(|ui| {
+        for (idx, (label, col)) in steps.iter().enumerate() {
+            let is_active = idx == active_idx || (!move_mode && active_idx >= 1 && idx == 1);
+            let is_done = idx < active_idx;
+            let (bg, border, ink) = if is_active {
+                (*col, *col, pal.accent_ink)
+            } else if is_done {
+                (
+                    pal.card.lerp_to_gamma(*col, if pal.dark { 0.16 } else { 0.08 }),
+                    *col,
+                    *col,
+                )
+            } else {
+                (pal.card_alt, pal.border, pal.dim)
+            };
+
+            let text = if is_done {
+                format!("✓ {label}")
+            } else {
+                (*label).to_string()
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text, FontId::monospace(10.0), ink);
+            let pad = Vec2::new(8.0, 3.5);
+            let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, CornerRadius::same(6), bg);
+            p.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            p.galley(rect.min + pad, galley, ink);
+
+            if idx + 1 < steps.len() {
+                let (conn, _) = ui.allocate_exact_size(Vec2::new(16.0, 12.0), Sense::hover());
+                let line_col = if is_done || is_active {
+                    *col
+                } else {
+                    pal.border_hi
+                };
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(conn.min.x + 2.0, conn.center().y),
+                        Pos2::new(conn.max.x - 2.0, conn.center().y),
+                    ],
+                    Stroke::new(1.5_f32, line_col),
+                );
+            }
+        }
+    });
+}
+
+/// Interactive OLED Archive Storage Spectrum vertical bar chart for the Activity tab.
+/// Clicking a month bar returns `Some(primary_folder_path)` to open directly in File Explorer.
+pub fn paint_archive_spectrum_chart(
+    ui: &mut Ui,
+    months: &[ArchiveMonthStat],
+    pal: &Palette,
+) -> Option<PathBuf> {
+    if months.is_empty() {
+        return None;
+    }
+
+    // Show up to the most recent 24 months so bars stay crisp and clickable
+    let visible = if months.len() > 24 {
+        &months[months.len() - 24..]
+    } else {
+        months
+    };
+    let max_bytes = visible
+        .iter()
+        .map(|m| m.total_bytes)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let total_h = 148.0;
+    let w = ui.available_width().max(120.0);
+    let (outer, resp) = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::click());
+    if !ui.is_rect_visible(outer) {
+        return None;
+    }
+
+    let p = ui.painter();
+    p.rect_filled(outer, CornerRadius::same(12), pal.well);
+    p.rect_stroke(
+        outer,
+        CornerRadius::same(12),
+        Stroke::new(1.0_f32, pal.border),
+        StrokeKind::Inside,
+    );
+
+    let label_band_h = 22.0;
+    let top_pad = 16.0;
+    let side_pad = 14.0;
+    let plot = Rect::from_min_max(
+        Pos2::new(outer.min.x + side_pad, outer.min.y + top_pad),
+        Pos2::new(outer.max.x - side_pad, outer.max.y - label_band_h),
+    );
+
+    // Subtle horizontal gridlines (100%, 50%, baseline) + peak scale readout
+    for (frac, stroke_col) in [
+        (0.0_f32, pal.border),
+        (0.5_f32, pal.border),
+        (1.0_f32, pal.border_hi),
+    ] {
+        let y = plot.top() + plot.height() * frac;
+        p.hline(plot.x_range(), y, Stroke::new(1.0_f32, stroke_col));
+    }
+    let peak_galley = p.layout_no_wrap(
+        format!("PEAK {}", format_bytes(max_bytes)),
+        FontId::monospace(9.5),
+        pal.dim,
+    );
+    p.galley(
+        Pos2::new(plot.right() - peak_galley.size().x, outer.min.y + 4.0),
+        peak_galley,
+        pal.dim,
+    );
+
+    let count = visible.len();
+    let slot_w = plot.width() / (count as f32).max(1.0);
+    let bar_w = (slot_w * 0.62).clamp(8.0, 36.0);
+    let hover_pos = ui.input(|i| i.pointer.hover_pos());
+    let file_col = if pal.dark {
+        Color32::from_rgb(186, 192, 206)
+    } else {
+        Color32::from_rgb(90, 96, 112)
+    };
+
+    let mut hovered_idx: Option<usize> = None;
+    let mut clicked_path: Option<PathBuf> = None;
+
+    // Decide x-axis label stride so month captions never overlap
+    let max_labels = (plot.width() / 56.0).floor().max(2.0) as usize;
+    let label_stride = count.div_ceil(max_labels).max(1);
+
+    for (idx, m) in visible.iter().enumerate() {
+        let cx = plot.left() + slot_w * (idx as f32 + 0.5);
+        let hit_rect = Rect::from_min_max(
+            Pos2::new(cx - slot_w * 0.5, plot.top()),
+            Pos2::new(cx + slot_w * 0.5, outer.max.y),
+        );
+        let is_hovered = hover_pos.is_some_and(|hp| hit_rect.contains(hp));
+        if is_hovered {
+            hovered_idx = Some(idx);
+            p.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(cx - slot_w * 0.44, plot.top() - 2.0),
+                    Pos2::new(cx + slot_w * 0.44, plot.bottom()),
+                ),
+                CornerRadius::same(6),
+                pal.accent_soft,
+            );
+        }
+
+        let frac = (m.total_bytes as f32 / max_bytes as f32).clamp(0.0, 1.0);
+        let bar_h = (plot.height() * frac).max(6.0);
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(cx - bar_w * 0.5, plot.bottom() - bar_h),
+            Pos2::new(cx + bar_w * 0.5, plot.bottom()),
+        );
+
+        // Proportional color split inside the bar by ACTUAL BYTES (photos green / videos orange / files silver)
+        let total_b = m.total_bytes.max(1) as f32;
+        let photo_h = if m.photo_bytes > 0 {
+            (bar_h * (m.photo_bytes as f32 / total_b)).max(3.0)
+        } else {
+            0.0
+        };
+        let video_h = if m.video_bytes > 0 {
+            (bar_h * (m.video_bytes as f32 / total_b)).max(3.0)
+        } else {
+            0.0
+        };
+        let file_h = if m.file_bytes > 0 {
+            (bar_h - photo_h - video_h).max(3.0)
+        } else {
+            0.0
+        };
+        let sum_h = (photo_h + video_h + file_h).max(1.0);
+        let scale = if sum_h > bar_h { bar_h / sum_h } else { 1.0 };
+        let photo_h = photo_h * scale;
+        let video_h = video_h * scale;
+        let file_h = file_h * scale;
+
+        if pal.dark {
+            let glow_col = if m.video_bytes >= m.photo_bytes && m.video_bytes > 0 {
+                pal.orange
+            } else {
+                pal.accent
+            };
+            p.rect_filled(
+                bar_rect.expand(1.5),
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(
+                    glow_col.r(),
+                    glow_col.g(),
+                    glow_col.b(),
+                    if is_hovered { 64 } else { 22 },
+                ),
+            );
+        }
+
+        let gap = 1.2_f32;
+        let mut cur_y = plot.bottom();
+        let mut drawn_any = false;
+        for (seg_h, col) in [(photo_h, pal.accent), (video_h, pal.orange), (file_h, file_col)] {
+            if seg_h <= 0.5 {
+                continue;
+            }
+            let bottom_y = if drawn_any {
+                (cur_y - gap).max(bar_rect.top())
+            } else {
+                cur_y
+            };
+            let top_y = (cur_y - seg_h).max(bar_rect.top());
+            if bottom_y - top_y > 0.5 {
+                p.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(bar_rect.left(), top_y),
+                        Pos2::new(bar_rect.right(), bottom_y),
+                    ),
+                    CornerRadius::same(3),
+                    col,
+                );
+            }
+            cur_y = top_y;
+            drawn_any = true;
+        }
+
+        if is_hovered {
+            p.rect_stroke(
+                bar_rect,
+                CornerRadius::same(3),
+                Stroke::new(1.2_f32, pal.ink),
+                StrokeKind::Outside,
+            );
+        }
+
+        // X-axis short month label
+        if idx % label_stride == 0 || idx + 1 == count {
+            let lbl_col = if is_hovered { pal.ink } else { pal.dim };
+            let g = p.layout_no_wrap(m.short_label.clone(), FontId::monospace(9.5), lbl_col);
+            let lx = (cx - g.size().x * 0.5).clamp(outer.min.x + 6.0, outer.max.x - g.size().x - 6.0);
+            p.galley(Pos2::new(lx, plot.bottom() + 5.0), g, lbl_col);
+        }
+    }
+
+    if let Some(idx) = hovered_idx {
+        let m = &visible[idx];
+        let mut details = Vec::new();
+        if m.photo_count > 0 {
+            details.push(format!("{} photos", m.photo_count));
+        }
+        if m.video_count > 0 {
+            details.push(format!("{} videos", m.video_count));
+        }
+        if m.file_count > 0 {
+            details.push(format!("{} files", m.file_count));
+        }
+        let tip = format!(
+            "{}\n{}  ·  {}\nClick to open folder",
+            m.label,
+            format_bytes(m.total_bytes),
+            details.join(" · ")
+        );
+        let resp = resp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tip);
+        if resp.clicked() {
+            clicked_path = Some(m.primary_folder.clone());
+        }
+    }
+
+    clicked_path
+}
+
 /// Each sample comes from a progress event, independent of the UI frame rate.
 #[derive(Default)]
 pub(super) struct Throughput {
@@ -341,10 +899,16 @@ impl Throughput {
 
     pub(super) fn paint(&self, ui: &mut Ui, pal: &Palette) {
         let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::hover());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), egui::Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, 7, pal.well);
-        let plot = rect.shrink(5.0);
+        p.rect_filled(rect, 8, pal.well);
+        p.rect_stroke(
+            rect,
+            8,
+            Stroke::new(1.0_f32, pal.border),
+            StrokeKind::Inside,
+        );
+        let plot = rect.shrink2(Vec2::new(6.0, 5.0));
         let peak = self.samples.iter().copied().fold(1.0_f32, f32::max);
         for y in [plot.top(), plot.center().y, plot.bottom()] {
             p.hline(plot.x_range(), y, Stroke::new(1.0_f32, pal.border));
@@ -359,16 +923,45 @@ impl Throughput {
         }
         if let Some(&latest) = points.first() {
             if points.len() > 1 {
+                // Per-segment convex trapezoid ribbon fill under the curve (never glitches on peaks/troughs)
+                let fill_col = Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    if pal.dark { 22 } else { 14 },
+                );
+                for seg in points.windows(2) {
+                    let (a, b) = (seg[0], seg[1]);
+                    p.add(egui::Shape::convex_polygon(
+                        vec![
+                            b,
+                            a,
+                            Pos2::new(a.x, plot.bottom()),
+                            Pos2::new(b.x, plot.bottom()),
+                        ],
+                        fill_col,
+                        Stroke::NONE,
+                    ));
+                }
                 if pal.dark {
                     p.add(egui::Shape::line(
                         points.clone(),
                         Stroke::new(5.0_f32, pal.accent_soft),
                     ));
                 }
-                p.add(egui::Shape::line(points, Stroke::new(1.6_f32, pal.accent)));
+                p.add(egui::Shape::line(points, Stroke::new(1.8_f32, pal.accent)));
             }
-            p.circle_filled(latest, 3.0, pal.accent);
+            p.circle_filled(latest, 3.2, pal.accent);
         }
+
+        // Crisp oscilloscope peak label top-left
+        let peak_txt = if self.samples.is_empty() {
+            "THROUGHPUT".to_string()
+        } else {
+            format!("PEAK {peak:.1} MB/s")
+        };
+        let g = p.layout_no_wrap(peak_txt, FontId::monospace(9.5), pal.dim);
+        p.galley(Pos2::new(plot.left() + 2.0, plot.top() + 1.0), g, pal.dim);
     }
 }
 

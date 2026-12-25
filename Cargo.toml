@@ -1,6 +1,6 @@
 [package]
 name = "justmoveit"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 description = "Lightweight Windows 11 app for one-click iPhone photo, video, and file backup, chronological sorting, and storage cleanup"
 authors = ["sscoob"]
@@ -41,6 +41,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
     "Win32_Security",
     "Win32_System_Power",

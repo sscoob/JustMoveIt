@@ -118,3 +118,230 @@ pub fn allow_wifi_drop_firewall() -> Result<(), String> {
 pub fn allow_wifi_drop_firewall() -> Result<(), String> {
     Err("Windows Firewall helper is only available on Windows.".to_string())
 }
+
+/// Taskbar progress bar state for native Windows 11 taskbar integration (`ITaskbarList3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarProgress {
+    Off,
+    Indeterminate,
+    Normal(u64, u64),
+    Paused(u64, u64),
+    Error(u64, u64),
+}
+
+/// Native Windows 11 window chrome & taskbar controller:
+/// - Syncs DWM immersive dark/light titlebar + pure OLED caption & border colors
+/// - Drives the native Windows Taskbar live progress indicator (`ITaskbarList3`)
+/// - Subtly flashes the taskbar icon if a transfer finishes while the app is unfocused
+pub struct WindowsChrome {
+    #[cfg(windows)]
+    hwnd: Option<windows::Win32::Foundation::HWND>,
+    #[cfg(windows)]
+    taskbar: Option<windows::Win32::UI::Shell::ITaskbarList3>,
+    last_dark: Option<bool>,
+    last_progress: Option<TaskbarProgress>,
+}
+
+impl Default for WindowsChrome {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowsChrome {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            hwnd: None,
+            #[cfg(windows)]
+            taskbar: None,
+            last_dark: None,
+            last_progress: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn ensure_hwnd(&mut self) -> Option<windows::Win32::Foundation::HWND> {
+        if self.hwnd.is_some() {
+            return self.hwnd;
+        }
+        use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+        };
+
+        struct Search {
+            pid: u32,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let state = &mut *(lparam.0 as *mut Search);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+            if win_pid == state.pid {
+                let mut buf = [0u16; 64];
+                let len = GetWindowTextW(hwnd, &mut buf) as usize;
+                if len > 0 && String::from_utf16_lossy(&buf[..len]) == "JustMoveIt" {
+                    state.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut search = Search {
+            pid: std::process::id(),
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(callback), LPARAM(&mut search as *mut Search as isize));
+        }
+        if let Some(h) = search.found {
+            self.hwnd = Some(h);
+            return Some(h);
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn ensure_taskbar(&mut self) -> Option<windows::Win32::UI::Shell::ITaskbarList3> {
+        if let Some(tb) = &self.taskbar {
+            return Some(tb.clone());
+        }
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+        let tb: ITaskbarList3 =
+            unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        unsafe {
+            let _ = tb.HrInit();
+        }
+        self.taskbar = Some(tb.clone());
+        Some(tb)
+    }
+
+    /// Syncs the native Windows 11 titlebar & border colors seamlessly to OLED dark or crisp light mode.
+    pub fn sync_theme(&mut self, dark: bool) {
+        if self.last_dark == Some(dark) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let Some(hwnd) = self.ensure_hwnd() else {
+                return;
+            };
+            use windows::Win32::Graphics::Dwm::{
+                DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+                DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            };
+            let use_dark: u32 = if dark { 1 } else { 0 };
+            // COLORREF is 0x00BBGGRR
+            let caption_color: u32 = if dark { 0x00090707 } else { 0x00FFFFFF };
+            let text_color: u32 = if dark { 0x00F5F3F2 } else { 0x00120F0E };
+            let border_color: u32 = if dark { 0x002B2424 } else { 0x00E0D9D6 };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &use_dark as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_CAPTION_COLOR,
+                    &caption_color as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TEXT_COLOR,
+                    &text_color as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &border_color as *const _ as *const _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+            self.last_dark = Some(dark);
+        }
+        #[cfg(not(windows))]
+        {
+            self.last_dark = Some(dark);
+        }
+    }
+
+    /// Updates the native Windows 11 Taskbar progress bar (deduplicated so idle frames do 0 COM calls).
+    pub fn set_taskbar_progress(&mut self, state: TaskbarProgress) {
+        if self.last_progress == Some(state) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let Some(hwnd) = self.ensure_hwnd() else {
+                return;
+            };
+            let Some(tb) = self.ensure_taskbar() else {
+                return;
+            };
+            use windows::Win32::UI::Shell::{
+                TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
+            };
+            unsafe {
+                match state {
+                    TaskbarProgress::Off => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_NOPROGRESS);
+                    }
+                    TaskbarProgress::Indeterminate => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_INDETERMINATE);
+                    }
+                    TaskbarProgress::Normal(done, total) => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_NORMAL);
+                        let _ = tb.SetProgressValue(hwnd, done.min(total), total.max(1));
+                    }
+                    TaskbarProgress::Paused(done, total) => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_PAUSED);
+                        let _ = tb.SetProgressValue(hwnd, done.min(total), total.max(1));
+                    }
+                    TaskbarProgress::Error(done, total) => {
+                        let _ = tb.SetProgressState(hwnd, TBPF_ERROR);
+                        let _ = tb.SetProgressValue(hwnd, done.min(total), total.max(1));
+                    }
+                }
+            }
+            self.last_progress = Some(state);
+        }
+        #[cfg(not(windows))]
+        {
+            self.last_progress = Some(state);
+        }
+    }
+
+    /// Subtly flashes the Windows taskbar button when a background transfer completes (never steals focus).
+    pub fn flash_if_unfocused(&mut self) {
+        #[cfg(windows)]
+        {
+            let Some(hwnd) = self.ensure_hwnd() else {
+                return;
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                FlashWindowEx, GetForegroundWindow, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY,
+            };
+            unsafe {
+                if GetForegroundWindow() == hwnd {
+                    return;
+                }
+                let info = FLASHWINFO {
+                    cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                    hwnd,
+                    dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                    uCount: 3,
+                    dwTimeout: 0,
+                };
+                let _ = FlashWindowEx(&info);
+            }
+        }
+    }
+}

@@ -347,6 +347,21 @@ pub fn cleanup_stale_staging_parts(staging_dir: &Path) -> usize {
     removed
 }
 
+/// Keeps up to the 5 largest files (descending by size, then name) for folder inspection previews.
+pub(crate) fn record_sample_file(samples: &mut Vec<(String, u64)>, name: String, size: u64) {
+    const LIMIT: usize = 5;
+    if samples.len() == LIMIT {
+        if let Some((_, smallest)) = samples.last() {
+            if size < *smallest {
+                return;
+            }
+        }
+    }
+    samples.push((name, size));
+    samples.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    samples.truncate(LIMIT);
+}
+
 pub fn build_scan_result(
     all_devices: Vec<DeviceInfo>,
     device: Option<DeviceInfo>,
@@ -429,10 +444,22 @@ pub fn build_scan_result(
         }
 
         match item.kind {
-            MediaKind::Photo => res.photo_count += 1,
-            MediaKind::Video => res.video_count += 1,
-            MediaKind::Sidecar => res.sidecar_count += 1,
-            MediaKind::File => res.file_count += 1,
+            MediaKind::Photo => {
+                res.photo_count += 1;
+                res.photo_bytes = res.photo_bytes.saturating_add(item.size);
+            }
+            MediaKind::Video => {
+                res.video_count += 1;
+                res.video_bytes = res.video_bytes.saturating_add(item.size);
+            }
+            MediaKind::Sidecar => {
+                res.sidecar_count += 1;
+                res.photo_bytes = res.photo_bytes.saturating_add(item.size);
+            }
+            MediaKind::File => {
+                res.file_count += 1;
+                res.file_bytes = res.file_bytes.saturating_add(item.size);
+            }
         }
         res.total_new_bytes = res.total_new_bytes.saturating_add(item.size);
 
@@ -450,9 +477,11 @@ pub fn build_scan_result(
             video_count: 0,
             file_count: 0,
             sidecar_count: 0,
+            sample_files: Vec::new(),
         });
         entry.item_count += 1;
         entry.total_bytes = entry.total_bytes.saturating_add(item.size);
+        record_sample_file(&mut entry.sample_files, item.name.clone(), item.size);
         match item.kind {
             MediaKind::Photo => entry.photo_count += 1,
             MediaKind::Video => entry.video_count += 1,
@@ -540,7 +569,9 @@ pub fn execute_transfer(
 ) -> TransferSummary {
     let total_items = items.len();
     let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+    let started_at = Instant::now();
     let mut speed_meter = SpeedMeter::new();
+    let mut peak_speed_bps: f64 = 0.0;
 
     let _awake = if cfg.keep_awake {
         Some(KeepAwakeGuard::acquire())
@@ -563,6 +594,9 @@ pub fn execute_transfer(
         destination: cfg.destination_dir.clone(),
         issues: Vec::new(),
         finished_at: Utc::now(),
+        elapsed_secs: 0.0,
+        peak_bytes_per_sec: 0.0,
+        created_folder_names: Vec::new(),
     };
 
     if let Err(e) = fs::create_dir_all(&cfg.destination_dir) {
@@ -753,8 +787,13 @@ pub fn execute_transfer(
                                   device_id: &str,
                                   mode: TransferMode| {
         if let Some(dir) = out.created_folder {
-            if created_dirs.insert(dir) {
+            if created_dirs.insert(dir.clone()) {
                 summary.folders_created += 1;
+                let rel = dir
+                    .strip_prefix(&summary.destination)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| dir.to_string_lossy().to_string());
+                summary.created_folder_names.push(rel);
             }
         }
         if out.copied_new {
@@ -884,6 +923,7 @@ pub fn execute_transfer(
         // Flush batched deletes once we accumulate DELETE_BATCH_SIZE verified items
         if pending_deletes.len() >= DELETE_BATCH_SIZE {
             let spd = speed_meter.record(bytes_done_overall);
+            peak_speed_bps = peak_speed_bps.max(spd);
             let safe_total = total_bytes.max(bytes_done_overall);
             on_progress(TransferProgress {
                 current_index: idx + 1,
@@ -940,6 +980,7 @@ pub fn execute_transfer(
                             summary.verified_count += 1;
 
                             let spd = speed_meter.record(bytes_done_overall);
+                            peak_speed_bps = peak_speed_bps.max(spd);
                             on_progress(TransferProgress {
                                 current_index: idx + 1,
                                 total_items,
@@ -967,6 +1008,7 @@ pub fn execute_transfer(
         }
 
         let spd = speed_meter.record(bytes_done_overall);
+        peak_speed_bps = peak_speed_bps.max(spd);
         on_progress(TransferProgress {
             current_index: idx + 1,
             total_items,
@@ -1011,6 +1053,7 @@ pub fn execute_transfer(
                         last_emit = Instant::now();
                         let now_done = bytes_done_overall + item_bytes_so_far;
                         let live_spd = speed_meter.record(now_done);
+                        peak_speed_bps = peak_speed_bps.max(live_spd);
                         on_progress(TransferProgress {
                             current_index: idx + 1,
                             total_items,
@@ -1130,6 +1173,7 @@ pub fn execute_transfer(
     // Flush any remaining verified deletes (skip new deletes if user explicitly clicked Stop Safely)
     if !summary.cancelled && !pending_deletes.is_empty() {
         let spd = speed_meter.record(bytes_done_overall);
+        peak_speed_bps = peak_speed_bps.max(spd);
         on_progress(TransferProgress {
             current_index: total_items,
             total_items,
@@ -1159,6 +1203,9 @@ pub fn execute_transfer(
     // Remove staging folder if empty
     let _ = fs::remove_dir(&staging_dir);
 
+    summary.created_folder_names.sort();
+    summary.elapsed_secs = started_at.elapsed().as_secs_f64();
+    summary.peak_bytes_per_sec = peak_speed_bps;
     summary.finished_at = Utc::now();
 
     if summary.copied_count > 0 || summary.deleted_count > 0 {

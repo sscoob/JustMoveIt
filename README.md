@@ -7,13 +7,17 @@
 [![Release](https://img.shields.io/github/v/release/sscoob/JustMoveIt?style=flat-square&color=18F260&labelColor=0D0D10)](https://github.com/sscoob/JustMoveIt/releases/latest)
 [![Windows CI](https://img.shields.io/github/actions/workflow/status/sscoob/JustMoveIt/ci.yml?style=flat-square&label=Windows%20CI&labelColor=0D0D10)](https://github.com/sscoob/JustMoveIt/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-white?style=flat-square&labelColor=0D0D10)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-3.65%20MB%20single%20exe-orange?style=flat-square&labelColor=0D0D10)](#why-justmoveit)
+[![Rust](https://img.shields.io/badge/Rust-3.82%20MB%20single%20exe-orange?style=flat-square&labelColor=0D0D10)](#why-justmoveit)
 
 **Zero iTunes · Zero Apple drivers · Zero iPhone app · Zero Electron/WebView2**
 
 <br/>
 
-<img src="docs/screenshots/usb-sync-oled.png" alt="JustMoveIt OLED Hardware UI" width="820" />
+<img src="docs/screenshots/usb-sync-oled.png" alt="JustMoveIt v1.7.0 OLED Hardware UI" width="820" />
+
+<br/>
+
+<img src="docs/screenshots/archive-spectrum-oled.png" alt="JustMoveIt v1.7.0 Interactive Archive Storage Spectrum" width="820" />
 
 </div>
 
@@ -25,8 +29,8 @@ Grab the latest release from **[GitHub Releases](https://github.com/sscoob/JustM
 
 | Option | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.6.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
-| **Portable Single Exe** | `JustMoveIt.exe` (~3.7 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
+| **Windows Installer (Recommended)** | `JustMoveIt-Setup-1.7.0.exe` | Per-user install (no admin UAC), adds Start Menu & Windows Search shortcut + Settings → Apps entry |
+| **Portable Single Exe** | `JustMoveIt.exe` (~3.8 MB) | Run anywhere, or run `JustMoveIt.exe --install` to register in Start Menu |
 
 ---
 
@@ -45,9 +49,12 @@ JustMoveIt talks directly to your plugged-in iPhone using native **Windows Porta
 - **Automatic Numbered Chronological Archive**: Splits `Photos\`, `Videos\`, and `Files\` into oldest-to-newest numbered month folders (`03_March, 2024` → `24_December, 2025` → `37_January, 2027`), automatically reuses existing tagged folders like `11_November, 2024 (DONE)`, pairs `.AAE`/`.XMP` edit sidecars with their matching media, and auto-creates future months.
 - **True Capture Date (EXIF + Video Atoms)**: Reads embedded EXIF `DateTimeOriginal` (`.HEIC`, `.JPG`, `.PNG`, `.DNG`, `.WebP`, `.AVIF`) and QuickTime/MP4 `mvhd` creation atoms in local time so media always lands in the exact right month.
 - **Verify-Before-Delete Safety**: Every file streams to a same-volume `.jmi-part` staging file, computes SHA-256, flushes with `sync_all()` in Move mode, atomically renames (collision-safe `_2`/`_3`), independently re-reads from SSD to verify size + SHA-256, logs to `%LOCALAPPDATA%\JustMoveIt\manifest.jsonl`, and **only then** deletes from iPhone (originals before `IMG_E*` edits and `.AAE` sidecars).
-- **Live Progress Bars & Throughput Sparkline**: Determinate folder-by-folder progress bar with live item/GB counters and **Cancel** during USB iPhone scanning, plus tall ruler-ticked progress bars with a 40-sample live `MB/s` sparkline, `ETA`, `Verified`, and `Freed` telemetry.
-- **Comfort & Power UX**: Above-the-fold `900×720` dashboard layout, keyboard shortcuts (`F5`/`Ctrl+R`, `Ctrl+1..5`, `Esc`), auto-fading toast notifications, drag-and-drop folders onto **Organize PC**, instant folder-preview search & Explorer quick-open, matching OLED mobile Wi-Fi upload page, and 0% idle CPU.
-- **Smart & Custom Filters (Instant <10ms Preview)**: Presets (`All new items`, `Keep this month`, `Older than 30d`, `Older than 90d`) + **`Custom`** (`Older than N days`, `Before date`, `Date range`, `Any date`, `Min file size MB`, and instant `Photos / Videos / Files` toggles).
+- **Native Windows 11 Integration (`DWM` + `ITaskbarList3`)**: Seamless OLED pure-black (`#070709`) & Light pure-white (`#FFFFFF`) native Win11 titlebar sync, live Taskbar icon progress bar during scans and transfers, and subtle unfocused taskbar flash when a background run completes.
+- **Interactive Archive Storage Spectrum**: Live monthly OLED bar chart on the **Activity** tab stacked by exact byte share (Photos green / Videos orange / Files silver) — hover any month to inspect counts & size, or click a bar to jump straight to that folder in File Explorer.
+- **Live Reclaim Projection & Expandable Folder Inspector**: Ruler-ticked iPhone Storage gauge projects exact `Before → After FREE (+GB FREED)` space with a glowing hatched neon reclaim zone, paired with an inline Media Mix strip, proportional per-folder storage underlines, and expandable `▸` top-5 largest file inspection before transferring.
+- **Live Stage Pipeline & Verified Transfer Receipt**: Active transfers display a 3-step OLED pipeline (`01 COPY → 02 SHA-256 VERIFY → 03 FREE SPACE`) and oscilloscope throughput sparkline with live peak `MB/s`, finishing with a 3-tile Verified Transfer Receipt (elapsed time, peak speed, created folders, and one-click **Copy Receipt**).
+- **Smart & Custom Filters (Instant <10ms Preview)**: Presets (`All new items`, `Keep this month`, `Older than 30d`, `Older than 90d`) + **`Custom`** (`Older than N days`, `Before date`, `Date range`, `Any date`, `Min file size MB`), instant `Photos / Videos / Files` toggles, one-click **`Heavy Videos ≥50MB`** storage-buster preset, and multi-device USB selector when multiple Apple devices are connected.
+- **Comfort & Power UX**: Paired Windows `Segoe UI` + `Cascadia Mono` tabular telemetry typography, above-the-fold `900×720` dashboard layout, keyboard shortcuts (`F5`/`Ctrl+R`, `Ctrl+1..5`, `Esc`), auto-fading toast notifications, drag-and-drop folders onto **Organize PC**, instant folder-preview search & Explorer quick-open, matching OLED mobile Wi-Fi upload page, and 0% idle CPU.
 - **Wi-Fi Files Drop & Organize PC Folder**: Built-in local PIN + QR server for iOS **Files** app documents (zero iPhone app) with SHA-256 duplicate detection, EXIF capture timestamp preservation, and one-click Private-network Windows Firewall setup + instant same-volume PC folder auto-organizer.
 
 ---

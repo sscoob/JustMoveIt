@@ -19,11 +19,22 @@ pub const MONTH_NAMES: [&str; 12] = [
     "December",
 ];
 
+pub const MONTH_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
 pub fn month_name(month: u32) -> &'static str {
     MONTH_NAMES
         .get(month.saturating_sub(1) as usize)
         .copied()
         .unwrap_or("January")
+}
+
+pub fn month_short(month: u32) -> &'static str {
+    MONTH_SHORT
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan")
 }
 
 /// Parses a numbered month folder name like:
@@ -201,6 +212,232 @@ pub fn precreate_month_folders(
     }
 
     Ok(created)
+}
+
+/// Monthly storage summary across `Photos`, `Videos`, and `Files` in the user's archive.
+#[derive(Debug, Clone)]
+pub struct ArchiveMonthStat {
+    pub seq: i32,
+    pub year: i32,
+    pub month: u32,
+    pub label: String,
+    pub short_label: String,
+    pub photo_count: usize,
+    pub video_count: usize,
+    pub file_count: usize,
+    pub photo_bytes: u64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
+    pub total_bytes: u64,
+    pub primary_folder: PathBuf,
+}
+
+/// Complete snapshot of the archive directory for the Activity storage spectrum and health tiles.
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveSnapshot {
+    pub root: PathBuf,
+    pub months: Vec<ArchiveMonthStat>,
+    pub total_files: usize,
+    pub total_bytes: u64,
+    pub photo_count: usize,
+    pub video_count: usize,
+    pub file_count: usize,
+    pub photo_bytes: u64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
+}
+
+/// Scans `base_dir` to build a chronological monthly breakdown of the user's archive.
+/// Supports both Numbered Months (`Photos/24_December, 2025`) and Year/Month (`2025/2025-12`).
+pub fn scan_archive_snapshot(base_dir: &Path) -> ArchiveSnapshot {
+    use crate::model::MediaKind;
+    use std::collections::BTreeMap;
+
+    let mut snap = ArchiveSnapshot {
+        root: base_dir.to_path_buf(),
+        ..ArchiveSnapshot::default()
+    };
+    if !base_dir.is_dir() {
+        return snap;
+    }
+
+    struct Acc {
+        seq: i32,
+        label: String,
+        photo_count: usize,
+        video_count: usize,
+        file_count: usize,
+        photo_bytes: u64,
+        video_bytes: u64,
+        file_bytes: u64,
+        total_bytes: u64,
+        primary_folder: PathBuf,
+        primary_bytes: u64,
+    }
+
+    let mut by_month: BTreeMap<(i32, u32), Acc> = BTreeMap::new();
+
+    let mut ingest_folder =
+        |year: i32, month: u32, seq: i32, label: String, folder: &Path| -> bool {
+            let Ok(entries) = fs::read_dir(folder) else {
+                return false;
+            };
+            let mut dir_bytes = 0u64;
+            let mut dir_photos = 0usize;
+            let mut dir_videos = 0usize;
+            let mut dir_files = 0usize;
+            let mut dir_photo_bytes = 0u64;
+            let mut dir_video_bytes = 0u64;
+            let mut dir_file_bytes = 0u64;
+            for entry in entries.filter_map(Result::ok) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') || name.ends_with(".jmi-part") {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let sz = meta.len();
+                dir_bytes = dir_bytes.saturating_add(sz);
+                match MediaKind::classify(&name) {
+                    MediaKind::Photo | MediaKind::Sidecar => {
+                        dir_photos += 1;
+                        dir_photo_bytes = dir_photo_bytes.saturating_add(sz);
+                        snap.photo_count += 1;
+                        snap.photo_bytes = snap.photo_bytes.saturating_add(sz);
+                    }
+                    MediaKind::Video => {
+                        dir_videos += 1;
+                        dir_video_bytes = dir_video_bytes.saturating_add(sz);
+                        snap.video_count += 1;
+                        snap.video_bytes = snap.video_bytes.saturating_add(sz);
+                    }
+                    MediaKind::File => {
+                        dir_files += 1;
+                        dir_file_bytes = dir_file_bytes.saturating_add(sz);
+                        snap.file_count += 1;
+                        snap.file_bytes = snap.file_bytes.saturating_add(sz);
+                    }
+                }
+            }
+
+            let dir_count = dir_photos + dir_videos + dir_files;
+            if dir_count == 0 {
+                return false;
+            }
+            snap.total_files += dir_count;
+            snap.total_bytes = snap.total_bytes.saturating_add(dir_bytes);
+
+            by_month
+                .entry((year, month))
+                .and_modify(|acc| {
+                    acc.photo_count += dir_photos;
+                    acc.video_count += dir_videos;
+                    acc.file_count += dir_files;
+                    acc.photo_bytes = acc.photo_bytes.saturating_add(dir_photo_bytes);
+                    acc.video_bytes = acc.video_bytes.saturating_add(dir_video_bytes);
+                    acc.file_bytes = acc.file_bytes.saturating_add(dir_file_bytes);
+                    acc.total_bytes = acc.total_bytes.saturating_add(dir_bytes);
+                    if dir_bytes > acc.primary_bytes {
+                        acc.primary_bytes = dir_bytes;
+                        acc.primary_folder = folder.to_path_buf();
+                    }
+                })
+                .or_insert_with(|| Acc {
+                    seq,
+                    label,
+                    photo_count: dir_photos,
+                    video_count: dir_videos,
+                    file_count: dir_files,
+                    photo_bytes: dir_photo_bytes,
+                    video_bytes: dir_video_bytes,
+                    file_bytes: dir_file_bytes,
+                    total_bytes: dir_bytes,
+                    primary_folder: folder.to_path_buf(),
+                    primary_bytes: dir_bytes,
+                });
+            true
+        };
+
+    // 1. Primary layout: Photos / Videos / Files -> numbered month folders
+    let mut found_primary = false;
+    for cat in ["Photos", "Videos", "Files"] {
+        let cat_dir = base_dir.join(cat);
+        let Ok(entries) = fs::read_dir(&cat_dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some((seq, year, month)) = parse_numbered_month_folder(&name) {
+                if ingest_folder(year, month, seq, name, &entry.path()) {
+                    found_primary = true;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback layout: Year/YYYY-MM if no numbered month folders held files
+    if !found_primary {
+        if let Ok(year_entries) = fs::read_dir(base_dir) {
+            for y_entry in year_entries.filter_map(Result::ok) {
+                if !y_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let y_name = y_entry.file_name().to_string_lossy().to_string();
+                let Ok(year) = y_name.parse::<i32>() else {
+                    continue;
+                };
+                if !(1970..=2150).contains(&year) {
+                    continue;
+                }
+                if let Ok(m_entries) = fs::read_dir(y_entry.path()) {
+                    for m_entry in m_entries.filter_map(Result::ok) {
+                        if !m_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                            continue;
+                        }
+                        let m_name = m_entry.file_name().to_string_lossy().to_string();
+                        if let Some((yy, mm)) = m_name.split_once('-') {
+                            if yy.parse::<i32>().ok() == Some(year) {
+                                if let Ok(month) = mm.parse::<u32>() {
+                                    if (1..=12).contains(&month) {
+                                        let lbl = format!("{}, {}", month_name(month), year);
+                                        ingest_folder(year, month, 0, lbl, &m_entry.path());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    snap.months = by_month
+        .into_iter()
+        .map(|((year, month), acc)| ArchiveMonthStat {
+            seq: acc.seq,
+            year,
+            month,
+            label: acc.label,
+            short_label: format!("{} '{:02}", month_short(month), year.rem_euclid(100)),
+            photo_count: acc.photo_count,
+            video_count: acc.video_count,
+            file_count: acc.file_count,
+            photo_bytes: acc.photo_bytes,
+            video_bytes: acc.video_bytes,
+            file_bytes: acc.file_bytes,
+            total_bytes: acc.total_bytes,
+            primary_folder: acc.primary_folder,
+        })
+        .collect();
+
+    snap
 }
 
 /// Extracts the true capture date from a local photo (EXIF DateTimeOriginal for JPEG/HEIC/PNG/TIFF/WebP/DNG)
@@ -419,5 +656,42 @@ mod tests {
         assert!(!tmp.path().join("Videos/11_November, 2024").exists());
         assert!(tmp.path().join("Photos/11_November, 2024").exists());
         assert!(tmp.path().join("Videos/13_January, 2025").exists());
+    }
+
+    #[test]
+    fn scan_archive_snapshot_aggregates_months_chronologically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nov_vid = tmp.path().join("Videos/11_November, 2024 (DONE)");
+        let dec_pic = tmp.path().join("Photos/24_December, 2025");
+        let dec_vid = tmp.path().join("Videos/24_December, 2025");
+        let empty_mo = tmp.path().join("Photos/25_January, 2026");
+        fs::create_dir_all(&nov_vid).unwrap();
+        fs::create_dir_all(&dec_pic).unwrap();
+        fs::create_dir_all(&dec_vid).unwrap();
+        fs::create_dir_all(&empty_mo).unwrap();
+
+        fs::write(nov_vid.join("CLIP_1.MOV"), vec![0u8; 5000]).unwrap();
+        fs::write(dec_pic.join("IMG_1.HEIC"), vec![0u8; 1200]).unwrap();
+        fs::write(dec_pic.join("IMG_2.JPG"), vec![0u8; 800]).unwrap();
+        fs::write(dec_vid.join("CLIP_2.MOV"), vec![0u8; 9000]).unwrap();
+        fs::write(dec_pic.join(".hidden.jmi-part"), vec![0u8; 9999]).unwrap();
+
+        let snap = scan_archive_snapshot(tmp.path());
+        assert_eq!(snap.months.len(), 2);
+        assert_eq!(snap.total_files, 4);
+        assert_eq!(snap.total_bytes, 16_000);
+        assert_eq!(snap.photo_count, 2);
+        assert_eq!(snap.video_count, 2);
+        assert_eq!(snap.photo_bytes, 2_000);
+        assert_eq!(snap.video_bytes, 14_000);
+
+        assert_eq!(snap.months[0].short_label, "Nov '24");
+        assert_eq!(snap.months[0].total_bytes, 5_000);
+        assert_eq!(snap.months[1].short_label, "Dec '25");
+        assert_eq!(snap.months[1].photo_count, 2);
+        assert_eq!(snap.months[1].video_count, 1);
+        assert_eq!(snap.months[1].total_bytes, 11_000);
+        // Primary folder for Dec 25 should point to Videos since 9000 > 2000
+        assert_eq!(snap.months[1].primary_folder, dec_vid);
     }
 }
