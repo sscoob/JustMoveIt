@@ -554,6 +554,15 @@ fn handle_client(stream: TcpStream, peer_ip: IpAddr, state: &SharedState) -> Res
             }
         }
         ("POST", "/upload") => {
+            if !origin_matches_host(&headers) {
+                send_response(
+                    &mut write_stream,
+                    403,
+                    "application/json",
+                    br#"{"ok":false,"error":"Cross-site upload blocked"}"#,
+                );
+                return Ok(());
+            }
             let req_token = headers.get("x-token").map(String::as_str).unwrap_or("");
             if !ct_eq(req_token, &state.token) {
                 send_response(
@@ -711,9 +720,14 @@ fn handle_client(stream: TcpStream, peer_ip: IpAddr, state: &SharedState) -> Res
             drop(out);
             let sha = hex::encode(hasher.finalize());
 
-            // Determine exact sorted folder using file type + EXIF/MP4 capture date (or filename/today if plain doc)
+            // Determine exact sorted folder using file type + EXIF/MP4 capture date
+            // (falling back to browser file.lastModified via X-Last-Modified before today's clock).
             let now = Utc::now();
-            let file_dt = extract_media_date_for_name(&part_path, &safe_name, now);
+            let client_fallback_dt = parse_client_last_modified(
+                headers.get("x-last-modified").map(String::as_str),
+                now,
+            );
+            let file_dt = extract_media_date_for_name(&part_path, &safe_name, client_fallback_dt);
             let local_dt = file_dt.with_timezone(&Local);
             let kind = MediaKind::classify(&safe_name);
             let category = kind.folder_name();
@@ -736,6 +750,7 @@ fn handle_client(stream: TcpStream, peer_ip: IpAddr, state: &SharedState) -> Res
                 }
             };
 
+            let folder_existed = folder.exists();
             if let Err(e) = fs::create_dir_all(&folder) {
                 let _ = fs::remove_file(&part_path);
                 let msg = format!(
@@ -744,6 +759,11 @@ fn handle_client(stream: TcpStream, peer_ip: IpAddr, state: &SharedState) -> Res
                 );
                 send_response(&mut write_stream, 500, "application/json", msg.as_bytes());
                 return Ok(());
+            }
+            if !folder_existed {
+                if let Ok(mut cache) = state.archive_cache.lock() {
+                    *cache = None;
+                }
             }
 
             // Set modified timestamp on staged file before atomic rename
@@ -938,6 +958,26 @@ fn percent_decode_inner(input: &str, plus_as_space: bool) -> String {
 
 fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Parses optional `X-Last-Modified` header (Unix ms from browser `file.lastModified`),
+/// rejecting out-of-range values (< 2000-01-01 or > now + 24h) and safely falling back to `now`.
+fn parse_client_last_modified(
+    raw: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> chrono::DateTime<Utc> {
+    const MIN_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
+    let Some(s) = raw else {
+        return now;
+    };
+    let Ok(ms) = s.trim().parse::<i64>() else {
+        return now;
+    };
+    let max_ms = now.timestamp_millis().saturating_add(86_400_000);
+    if !(MIN_MS..=max_ms).contains(&ms) {
+        return now;
+    }
+    chrono::DateTime::from_timestamp_millis(ms).unwrap_or(now)
 }
 
 fn render_mobile_page(authed: bool, token: &str) -> String {
@@ -1169,6 +1209,9 @@ function uploadOne(file, onPct) {{
     xhr.timeout = 300000;
     xhr.setRequestHeader('X-Token', token);
     xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+    if (typeof file.lastModified === 'number' && isFinite(file.lastModified) && file.lastModified > 0) {{
+      xhr.setRequestHeader('X-Last-Modified', String(Math.floor(file.lastModified)));
+    }}
     xhr.upload.onprogress = e => {{
       if (e.lengthComputable && e.total) onPct(Math.floor((e.loaded / e.total) * 100), e.loaded);
     }};
@@ -1226,5 +1269,20 @@ mod tests {
         assert!(rl.check_locked(ip, now).is_some());
         rl.record_success(ip);
         assert!(rl.check_locked(ip, now).is_none());
+    }
+
+    #[test]
+    fn parse_client_last_modified_accepts_valid_ms_and_rejects_garbage() {
+        let now = chrono::DateTime::from_timestamp(1_766_664_000, 0).unwrap();
+        let nov_2024_ms = 1_731_924_000_000i64; // 2024-11-18T10:00:00Z
+        let parsed = parse_client_last_modified(Some(&nov_2024_ms.to_string()), now);
+        assert_eq!(parsed.timestamp_millis(), nov_2024_ms);
+
+        // Epoch 0, pre-2000, far future, and non-numeric values safely fall back to `now`
+        assert_eq!(parse_client_last_modified(Some("0"), now), now);
+        assert_eq!(parse_client_last_modified(Some("500000000000"), now), now);
+        assert_eq!(parse_client_last_modified(Some("9999999999999"), now), now);
+        assert_eq!(parse_client_last_modified(Some("not-a-number"), now), now);
+        assert_eq!(parse_client_last_modified(None, now), now);
     }
 }

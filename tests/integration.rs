@@ -1304,3 +1304,55 @@ fn pre_start_year_00_folder_is_reused_and_included_in_snapshot() {
     assert_eq!(snap.months[0].short_label, "Nov '23");
     assert_eq!(snap.total_files, 1);
 }
+
+#[test]
+fn wifi_drop_uses_x_last_modified_for_plain_docs_and_blocks_cross_site_uploads() {
+    use justmoveit::wifi_drop::WifiDropServer;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("archive");
+    let data = tmp.path().join("appdata");
+
+    let mut srv = WifiDropServer::start_on_addr(
+        "127.0.0.1",
+        Some(0),
+        dest.clone(),
+        data,
+        FolderLayout::ArchiveTimeline,
+        2024,
+        None,
+    )
+    .unwrap();
+    let port = srv.info.port;
+    let token = srv.info.token.clone();
+
+    let send_raw = |req: &[u8]| -> String {
+        let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // 1. Cross-site Origin on POST /upload is blocked with 403 even with valid token
+    let evil = format!(
+        "POST /upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nX-Token: {token}\r\nX-Filename: doc.pdf\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+    );
+    let r_evil = send_raw(evil.as_bytes());
+    assert!(r_evil.starts_with("HTTP/1.1 403"), "expected 403, got: {r_evil}");
+
+    // 2. Plain PDF with X-Last-Modified = 2024-11-18T12:00:00Z sorts into Files/11_November, 2024!
+    let nov_2024_ms = 1_731_931_200_000i64;
+    let good = format!(
+        "POST /upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nX-Token: {token}\r\nX-Filename: LeaseAgreement.pdf\r\nX-Last-Modified: {nov_2024_ms}\r\nContent-Length: 9\r\nConnection: close\r\n\r\npdf-bytes"
+    );
+    let r_good = send_raw(good.as_bytes());
+    assert!(r_good.starts_with("HTTP/1.1 200"), "expected 200, got: {r_good}");
+    assert!(
+        dest.join("Files/11_November, 2024/LeaseAgreement.pdf").exists(),
+        "Expected X-Last-Modified PDF to sort into 11_November, 2024! resp={r_good}"
+    );
+
+    srv.stop();
+}

@@ -3,7 +3,7 @@ use super::components::{
     render_progress_panel, render_summary_banner,
 };
 use super::widgets::{
-    alert_banner, compact_primary_button, filter_chip, hairline_divider, mono,
+    alert_banner, compact_primary_button, filter_chip, ghost_button, hairline_divider, mono,
     paint_drop_folder_emblem, paint_progress_bar, primary_cta, secondary_button, semibold,
     surface_panel, tactile, Palette,
 };
@@ -210,6 +210,18 @@ impl JustMoveItApp {
             let mut organize = None;
             if let Some(plan) = &self.pc_plan {
                 if !self.pc_running && !self.pc_scanning {
+                    let (selected_count, selected_bytes) =
+                        if self.pc_preview.excluded_folders.is_empty() {
+                            (plan.items.len(), plan.total_bytes)
+                        } else {
+                            let excl = &self.pc_preview.excluded_folders;
+                            plan.items
+                                .iter()
+                                .filter(|i| !excl.contains(&i.planned_rel_dir))
+                                .fold((0usize, 0u64), |(c, b), i| {
+                                    (c + 1, b.saturating_add(i.device_item.size))
+                                })
+                        };
                     ui.add_space(14.0);
                     surface_panel(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -231,16 +243,25 @@ impl JustMoveItApp {
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.label(semibold("Sort preview", 15.0, pal.ink));
-                                    ui.label(mono(
-                                        format!(
-                                            "{} {} · {}",
-                                            format_count(plan.items.len()),
-                                            pluralize(plan.items.len(), "item", "items"),
-                                            format_bytes(plan.total_bytes)
-                                        ),
-                                        12.0,
-                                        pal.muted,
-                                    ));
+                                    let skipped_folders = self.pc_preview.excluded_folders.len();
+                                    let mut meta = format!(
+                                        "{} {} · {}",
+                                        format_count(selected_count),
+                                        pluralize(selected_count, "item", "items"),
+                                        format_bytes(selected_bytes)
+                                    );
+                                    if skipped_folders > 0 {
+                                        meta.push_str(&format!(
+                                            " · {} skipped",
+                                            format_count(skipped_folders)
+                                        ));
+                                    }
+                                    ui.label(mono(meta, 12.0, pal.muted));
+                                    if skipped_folders > 0
+                                        && ghost_button(ui, "Select all", pal.accent, pal, 22.0)
+                                    {
+                                        self.pc_preview.excluded_folders.clear();
+                                    }
                                 });
                             });
                         });
@@ -267,13 +288,15 @@ impl JustMoveItApp {
                             );
                         } else {
                             if let Some(free) = plan.dest_free_bytes {
-                                if plan.total_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free {
+                                if selected_bytes > 0
+                                    && selected_bytes.saturating_add(DISK_SPACE_BUFFER_BYTES) > free
+                                {
                                     alert_banner(
                                         ui,
                                         &format!(
                                             "Low free space on destination drive: {} free, {} selected. Same-drive Move & Sort needs no extra space; Copy & Sort requires free space.",
                                             format_bytes(free),
-                                            format_bytes(plan.total_bytes)
+                                            format_bytes(selected_bytes)
                                         ),
                                         pal.caution_soft,
                                         pal.caution,
@@ -291,22 +314,30 @@ impl JustMoveItApp {
                             ui.add_space(14.0);
                             hairline_divider(ui, pal);
                             ui.add_space(12.0);
+                            let can_sort = selected_count > 0;
                             ui.columns(2, |cols| {
+                                let move_lbl = if can_sort {
+                                    format!(
+                                        "Move & Sort {} {}",
+                                        format_count(selected_count),
+                                        pluralize(selected_count, "item", "items")
+                                    )
+                                } else {
+                                    "All folders skipped".to_string()
+                                };
                                 if primary_cta(
                                     &mut cols[0],
-                                    &format!(
-                                        "Move & Sort {} {}",
-                                        format_count(plan.items.len()),
-                                        pluralize(plan.items.len(), "item", "items")
-                                    ),
+                                    &move_lbl,
                                     pal.accent,
                                     pal.accent_ink,
-                                    true,
+                                    can_sort,
                                     pal,
                                 ) {
                                     organize = Some(true);
                                 }
-                                let fill = if pal.dark {
+                                let fill = if !can_sort {
+                                    pal.well
+                                } else if pal.dark {
                                     pal.surface_hover
                                 } else {
                                     pal.surface
@@ -314,14 +345,19 @@ impl JustMoveItApp {
                                 let btn = Button::new(
                                     RichText::new("Copy & Sort (Keep Originals)")
                                         .size(13.5)
-                                        .color(pal.ink),
+                                        .color(if can_sort { pal.ink } else { pal.dim }),
                                 )
                                 .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, pal.border_hi))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if can_sort { pal.border_hi } else { pal.border },
+                                ))
                                 .corner_radius(CornerRadius::same(10));
                                 let width = cols[1].available_width();
-                                let copy = cols[1].add_sized([width, 44.0], btn);
-                                if tactile(copy, pal.accent, 10, &cols[1]) {
+                                let copy = cols[1]
+                                    .add_enabled_ui(can_sort, |ui| ui.add_sized([width, 44.0], btn))
+                                    .inner;
+                                if can_sort && tactile(copy, pal.accent, 10, &cols[1]) {
                                     organize = Some(false);
                                 }
                             });

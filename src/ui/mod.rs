@@ -15,11 +15,12 @@ use crate::config::AppConfig;
 use crate::engine::{WorkerCommand, WorkerEvent, WorkerHandle};
 use crate::install;
 use crate::manifest::{
-    verify_archive_entries, ArchiveVerifyProgress, ArchiveVerifyResult, SyncManifest,
+    filter_entries_for_archive, verify_archive_entries, ArchiveVerifyProgress, ArchiveVerifyResult,
+    SyncManifest,
 };
 use crate::model::{
-    format_bytes, format_eta, ActivityRecord, AgeFilter, DeviceState, ScanProgress, ScanResult,
-    TransferProgress, TransferSummary,
+    format_bytes, format_eta, ActivityRecord, AgeFilter, DeviceItem, DeviceState, MediaKind,
+    ScanProgress, ScanResult, TransferProgress, TransferSummary,
 };
 use crate::organizer::{
     execute_local_organize, scan_local_folder_with_progress, LocalOrganizePlan,
@@ -100,6 +101,18 @@ enum DupAuditEvent {
         freed_bytes: u64,
         errors: Vec<String>,
     },
+}
+
+pub(super) struct SelectedUsbStats {
+    pub count: usize,
+    pub total_bytes: u64,
+    pub photo_count: usize,
+    pub video_count: usize,
+    pub file_count: usize,
+    pub sidecar_count: usize,
+    pub photo_bytes: u64,
+    pub video_bytes: u64,
+    pub file_bytes: u64,
 }
 
 enum VerifyEvent {
@@ -323,19 +336,23 @@ impl JustMoveItApp {
             full_sha256: self.verify_full_sha,
         };
         let data_dir = self.data_dir.clone();
+        let dest_dir = self.config.destination_dir.clone();
         let full_sha = self.verify_full_sha;
         let cancel = Arc::clone(&self.verify_cancel);
         let (tx, rx) = mpsc::channel();
         self.verify_rx = Some(rx);
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let entries = SyncManifest::load(&data_dir).entries();
+            let all_entries = SyncManifest::load(&data_dir).entries();
+            let (entries, other_skipped) = filter_entries_for_archive(&all_entries, &dest_dir);
             let tx_p = tx.clone();
             let ctx_p = ctx_c.clone();
-            let res = verify_archive_entries(&entries, full_sha, &cancel, &mut |p| {
+            let mut res = verify_archive_entries(&entries, full_sha, &cancel, &mut |p| {
                 let _ = tx_p.send(VerifyEvent::Progress(p));
                 ctx_p.request_repaint();
             });
+            res.archive_root = dest_dir;
+            res.other_archive_skipped = other_skipped;
             let _ = tx.send(VerifyEvent::Finished(res));
             ctx_c.request_repaint();
         });
@@ -591,6 +608,81 @@ impl JustMoveItApp {
         }
     }
 
+    pub(super) fn is_usb_item_selected(&self, item: &DeviceItem) -> bool {
+        if self.usb_preview.excluded_folders.is_empty() {
+            return true;
+        }
+        self.scan
+            .planned_folder_by_id
+            .get(&item.object_id)
+            .is_none_or(|rel| !self.usb_preview.excluded_folders.contains(rel))
+    }
+
+    pub(super) fn selected_usb_stats(&self) -> SelectedUsbStats {
+        if self.usb_preview.excluded_folders.is_empty() {
+            return SelectedUsbStats {
+                count: self.scan.new_items.len(),
+                total_bytes: self.scan.total_new_bytes,
+                photo_count: self.scan.photo_count,
+                video_count: self.scan.video_count,
+                file_count: self.scan.file_count,
+                sidecar_count: self.scan.sidecar_count,
+                photo_bytes: self.scan.photo_bytes,
+                video_bytes: self.scan.video_bytes,
+                file_bytes: self.scan.file_bytes,
+            };
+        }
+        let mut s = SelectedUsbStats {
+            count: 0,
+            total_bytes: 0,
+            photo_count: 0,
+            video_count: 0,
+            file_count: 0,
+            sidecar_count: 0,
+            photo_bytes: 0,
+            video_bytes: 0,
+            file_bytes: 0,
+        };
+        for item in &self.scan.new_items {
+            if !self.is_usb_item_selected(item) {
+                continue;
+            }
+            s.count += 1;
+            s.total_bytes = s.total_bytes.saturating_add(item.size);
+            match item.kind {
+                MediaKind::Photo => {
+                    s.photo_count += 1;
+                    s.photo_bytes = s.photo_bytes.saturating_add(item.size);
+                }
+                MediaKind::Video => {
+                    s.video_count += 1;
+                    s.video_bytes = s.video_bytes.saturating_add(item.size);
+                }
+                MediaKind::Sidecar => {
+                    s.sidecar_count += 1;
+                    s.photo_bytes = s.photo_bytes.saturating_add(item.size);
+                }
+                MediaKind::File => {
+                    s.file_count += 1;
+                    s.file_bytes = s.file_bytes.saturating_add(item.size);
+                }
+            }
+        }
+        s
+    }
+
+    pub(super) fn selected_usb_items(&self) -> Vec<DeviceItem> {
+        if self.usb_preview.excluded_folders.is_empty() {
+            return self.scan.new_items.clone();
+        }
+        self.scan
+            .new_items
+            .iter()
+            .filter(|item| self.is_usb_item_selected(item))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn can_transfer(&self) -> bool {
         !self.transferring
             && !self.scanning
@@ -601,7 +693,7 @@ impl JustMoveItApp {
                 .device
                 .as_ref()
                 .is_some_and(|d| d.state == DeviceState::Ready)
-            && !self.scan.new_items.is_empty()
+            && self.selected_usb_stats().count > 0
             && (self.config.age_filter != AgeFilter::Custom
                 || self.config.custom_filter.validation_error().is_none())
     }
@@ -613,15 +705,20 @@ impl JustMoveItApp {
         let Some(dev) = self.scan.device.clone() else {
             return;
         };
+        let items = self.selected_usb_items();
+        if items.is_empty() {
+            return;
+        }
+        let total_bytes: u64 = items.iter().map(|i| i.size).sum();
         self.transferring = true;
         self.scroll_to_top = true;
         self.usb_speed = Throughput::default();
         self.last_summary = None;
         self.progress = Some(TransferProgress {
             current_index: 0,
-            total_items: self.scan.new_items.len(),
+            total_items: items.len(),
             bytes_done: 0,
-            total_bytes: self.scan.total_new_bytes,
+            total_bytes,
             current_file: "Preparing transfer...".to_string(),
             current_folder: String::new(),
             stage: "Starting".to_string(),
@@ -634,7 +731,7 @@ impl JustMoveItApp {
             .tx
             .send(WorkerCommand::StartTransfer {
                 device: dev,
-                items: self.scan.new_items.clone(),
+                items,
                 config: self.config.clone(),
             })
             .is_err()
@@ -716,9 +813,14 @@ impl JustMoveItApp {
         if self.pc_running || self.pc_scanning || self.pc_error.is_some() {
             return;
         }
-        let Some(plan) = self.pc_plan.take() else {
+        let Some(mut plan) = self.pc_plan.take() else {
             return;
         };
+        if !self.pc_preview.excluded_folders.is_empty() {
+            let excl = &self.pc_preview.excluded_folders;
+            plan.items.retain(|i| !excl.contains(&i.planned_rel_dir));
+            plan.total_bytes = plan.items.iter().map(|i| i.device_item.size).sum();
+        }
         if plan.items.is_empty() {
             return;
         }
@@ -766,6 +868,7 @@ impl JustMoveItApp {
                     if let Some(d) = &res.device {
                         self.selected_device_id = Some(d.id.clone());
                     }
+                    self.usb_preview.prune_excluded(&res.folder_plan);
                     self.scan = *res;
                 }
                 WorkerEvent::ScanError(err) => {
@@ -867,6 +970,7 @@ impl JustMoveItApp {
                     }
                     LocalOrgEvent::Scanned(Ok(plan)) => {
                         self.pc_scanning = false;
+                        self.pc_preview.prune_excluded(&plan.folder_plan);
                         self.pc_plan = Some(plan);
                         self.pc_error = None;
                     }
@@ -1604,6 +1708,7 @@ mod tests {
             query: " FEB ".into(),
             expanded: false,
             inspected: HashSet::new(),
+            excluded_folders: HashSet::new(),
             sort_by_size: false,
         };
         let mut render = |folders: &[FolderPlanEntry]| {
@@ -1761,5 +1866,25 @@ mod tests {
         assert!(lines[0].starts_with("timestamp,source,action,"));
         assert!(lines[1].contains("\"Apple \"\"Pro\"\", iPhone\""));
         assert!(lines[1].contains("\"D:\\Archive\\24_December, 2025\""));
+    }
+
+    #[test]
+    fn usb_selective_folder_skip_updates_selection_and_cta_state() {
+        let (_tmp, _ctx, mut app) = mock_app();
+        assert_eq!(app.scan.folder_plan.len(), 1);
+        assert!(app.can_transfer());
+        assert_eq!(app.selected_usb_items().len(), 1);
+        assert_eq!(app.selected_usb_stats().count, 1);
+
+        let rel = app.scan.folder_plan[0].relative_dir.clone();
+        app.usb_preview.excluded_folders.insert(rel);
+        assert_eq!(app.selected_usb_items().len(), 0);
+        assert_eq!(app.selected_usb_stats().count, 0);
+        assert_eq!(app.selected_usb_stats().total_bytes, 0);
+        assert!(!app.can_transfer());
+
+        app.usb_preview.excluded_folders.clear();
+        assert!(app.can_transfer());
+        assert_eq!(app.selected_usb_items().len(), 1);
     }
 }

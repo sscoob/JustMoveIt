@@ -330,14 +330,55 @@ pub struct ArchiveVerifyProgress {
 
 #[derive(Debug, Clone, Default)]
 pub struct ArchiveVerifyResult {
+    pub archive_root: PathBuf,
     pub total_checked: usize,
     pub intact_count: usize,
     pub missing_count: usize,
     pub changed_count: usize,
+    pub other_archive_skipped: usize,
     pub full_sha256: bool,
     pub cancelled: bool,
     pub missing_samples: Vec<String>,
     pub changed_samples: Vec<String>,
+}
+
+fn normalize_archive_prefix(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    while s.ends_with('\\') && s.len() > 3 {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+/// Filters manifest entries to those whose `dest_path` resides under `archive_root`.
+/// Returns `(matching_entries, skipped_from_other_archives)`.
+pub fn filter_entries_for_archive(
+    entries: &[ManifestEntry],
+    archive_root: &Path,
+) -> (Vec<ManifestEntry>, usize) {
+    let root_norm = normalize_archive_prefix(archive_root);
+    if root_norm.is_empty() {
+        return (entries.to_vec(), 0);
+    }
+    let prefix_with_sep = if root_norm.ends_with('\\') {
+        root_norm.clone()
+    } else {
+        format!("{root_norm}\\")
+    };
+    let mut matched = Vec::new();
+    let mut skipped = 0usize;
+    for entry in entries {
+        let p_norm = normalize_archive_prefix(Path::new(&entry.dest_path));
+        if p_norm == root_norm || p_norm.starts_with(&prefix_with_sep) {
+            matched.push(entry.clone());
+        } else {
+            skipped += 1;
+        }
+    }
+    (matched, skipped)
 }
 
 /// Re-verifies every unique file recorded in `manifest.jsonl` on disk.
@@ -598,5 +639,29 @@ mod tests {
             can_delete: true,
         };
         assert!(reloaded.is_synced_for_mode("iphone", &item, TransferMode::MoveAndFreeSpace));
+    }
+
+    #[test]
+    fn filter_entries_for_archive_uses_component_boundaries_and_ignores_case() {
+        let make = |p: &str| ManifestEntry {
+            device_id: "d".into(),
+            persistent_id: p.into(),
+            name: "a.jpg".into(),
+            size: 10,
+            created_ts: 1700000000,
+            sha256: "abc".into(),
+            dest_path: p.into(),
+            deleted_from_device: true,
+            synced_at: Utc::now(),
+        };
+        let entries = vec![
+            make(r"D:\Archive\Photos\24_December, 2025\IMG_1.HEIC"),
+            make(r"d:/archive/Videos/11_November, 2024/CLIP.MOV"),
+            make(r"D:\Archive2\Photos\IMG_2.HEIC"),
+            make(r"E:\ExternalSSD\Photos\IMG_3.HEIC"),
+        ];
+        let (matched, skipped) = filter_entries_for_archive(&entries, Path::new(r"D:\Archive\"));
+        assert_eq!(matched.len(), 2);
+        assert_eq!(skipped, 2);
     }
 }

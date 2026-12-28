@@ -616,6 +616,8 @@ pub fn build_scan_result(
             .parent()
             .unwrap_or(&cfg.destination_dir)
             .to_path_buf();
+        res.planned_folder_by_id
+            .insert(item.object_id.clone(), rel_dir.clone());
         record_folder_plan_entry(&mut plan_map, rel_dir, full_dir, will_create, item);
 
         new_items.push(item.clone());

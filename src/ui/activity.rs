@@ -28,6 +28,13 @@ impl JustMoveItApp {
             self.dup_confirm_recycle = false;
             self.dup_confirm_group = None;
         }
+        if self
+            .verify_result
+            .as_ref()
+            .is_some_and(|r| !r.archive_root.as_os_str().is_empty() && r.archive_root != self.config.destination_dir)
+        {
+            self.verify_result = None;
+        }
         if needs_snap && !self.archive_scanning {
             self.refresh_archive_snapshot(ctx);
         }
@@ -265,7 +272,9 @@ impl JustMoveItApp {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.label(semibold("Archive Integrity", 15.0, pal.ink));
                             if let Some(res) = &self.verify_result {
-                                if res.missing_count == 0 && res.changed_count == 0 {
+                                if res.total_checked == 0 && res.other_archive_skipped > 0 {
+                                    pill_tag(ui, "No entries here", pal.muted, pal);
+                                } else if res.missing_count == 0 && res.changed_count == 0 {
                                     pill_tag(
                                         ui,
                                         &format!("{} intact", format_count(res.intact_count)),
@@ -320,25 +329,47 @@ impl JustMoveItApp {
                     ui.add_space(8.0);
                     hairline_divider(ui, pal);
                     ui.add_space(8.0);
-                    ui.label(mono(
-                        format!(
-                            "{} intact  ·  {} missing  ·  {} changed  ({})",
-                            format_count(res.intact_count),
-                            format_count(res.missing_count),
-                            format_count(res.changed_count),
-                            if res.full_sha256 {
-                                "SHA-256 verified"
+                    if res.total_checked == 0 && res.other_archive_skipped > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "No manifest entries match this archive folder ({} recorded in other archive paths).",
+                                format_count(res.other_archive_skipped)
+                            ))
+                            .size(12.0)
+                            .color(pal.muted),
+                        );
+                    } else {
+                        ui.label(mono(
+                            format!(
+                                "{} intact  ·  {} missing  ·  {} changed  ({})",
+                                format_count(res.intact_count),
+                                format_count(res.missing_count),
+                                format_count(res.changed_count),
+                                if res.full_sha256 {
+                                    "SHA-256 verified"
+                                } else {
+                                    "size + presence check"
+                                }
+                            ),
+                            12.0,
+                            if res.missing_count == 0 && res.changed_count == 0 {
+                                pal.ink
                             } else {
-                                "size + presence check"
-                            }
-                        ),
-                        12.0,
-                        if res.missing_count == 0 && res.changed_count == 0 {
-                            pal.ink
-                        } else {
-                            pal.caution
-                        },
-                    ));
+                                pal.caution
+                            },
+                        ));
+                        if res.other_archive_skipped > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} manifest {} on other archive paths skipped.",
+                                    format_count(res.other_archive_skipped),
+                                    pluralize(res.other_archive_skipped, "entry", "entries")
+                                ))
+                                .size(11.5)
+                                .color(pal.dim),
+                            );
+                        }
+                    }
                     for m in res.missing_samples.iter().take(5) {
                         ui.label(
                             RichText::new(format!("• Missing: {m}"))

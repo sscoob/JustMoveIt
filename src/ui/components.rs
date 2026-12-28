@@ -21,7 +21,19 @@ pub(super) struct FolderPreview {
     pub expanded: bool,
     pub query: String,
     pub inspected: HashSet<String>,
+    pub excluded_folders: HashSet<String>,
     pub sort_by_size: bool,
+}
+
+impl FolderPreview {
+    /// Drops excluded folder keys that no longer appear in the refreshed plan.
+    pub fn prune_excluded(&mut self, folders: &[FolderPlanEntry]) {
+        if self.excluded_folders.is_empty() {
+            return;
+        }
+        let valid: HashSet<&str> = folders.iter().map(|f| f.relative_dir.as_str()).collect();
+        self.excluded_folders.retain(|k| valid.contains(k.as_str()));
+    }
 }
 
 /// Centers content horizontally within `max_width` so wide/maximized monitors stay balanced & legible.
@@ -261,9 +273,16 @@ pub(super) fn render_folder_plan_rows(
         rendered += 1;
 
         let is_inspected = preview.inspected.contains(&entry.relative_dir);
+        let is_excluded = preview.excluded_folders.contains(&entry.relative_dir);
         let has_samples = !entry.sample_files.is_empty();
         let mut toggle_inspect = false;
         let mut open_existing = false;
+        let mut include_checked = !is_excluded;
+        let mut checkbox_clicked = false;
+        let mut checkbox_hovered = false;
+
+        let name_col = if is_excluded { pal.dim } else { pal.ink };
+        let meta_col = if is_excluded { pal.dim } else { pal.muted };
 
         // Paint hover fill BEHIND row text using Shape::Noop placeholder
         let bg_idx = ui.painter().add(Shape::Noop);
@@ -276,7 +295,7 @@ pub(super) fn render_folder_plan_rows(
                         Vec2::new(74.0, 22.0),
                         Layout::right_to_left(Align::Center),
                         |ui| {
-                            ui.label(mono(format_bytes(entry.total_bytes), 12.0, pal.ink).strong());
+                            ui.label(mono(format_bytes(entry.total_bytes), 12.0, name_col).strong());
                         },
                     );
                     // Fixed right-aligned tabular column: Count (64px)
@@ -289,7 +308,7 @@ pub(super) fn render_folder_plan_rows(
                                 format_count(entry.item_count),
                                 pluralize(entry.item_count, "item", "items")
                             );
-                            ui.label(RichText::new(count_str).size(11.5).color(pal.muted));
+                            ui.label(RichText::new(count_str).size(11.5).color(meta_col));
                         },
                     );
                     // Fixed right-aligned tabular column: Badge / Open (48px)
@@ -297,15 +316,26 @@ pub(super) fn render_folder_plan_rows(
                         Vec2::new(48.0, 22.0),
                         Layout::right_to_left(Align::Center),
                         |ui| {
-                            if entry.will_create {
+                            if is_excluded {
+                                pill_tag(ui, "Skip", pal.dim, pal);
+                            } else if entry.will_create {
                                 pill_tag(ui, "New", pal.accent, pal);
                             } else if ghost_button(ui, "Open", pal.accent, pal, 22.0) {
                                 open_existing = true;
                             }
                         },
                     );
-                    // Flexible left-aligned folder path + chevron
+                    // Flexible left-aligned include checkbox + chevron + folder path
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let cb = ui
+                            .checkbox(&mut include_checked, "")
+                            .on_hover_text(if is_excluded {
+                                "Include this folder in transfer"
+                            } else {
+                                "Skip this folder"
+                            });
+                        checkbox_clicked = cb.changed();
+                        checkbox_hovered = cb.hovered();
                         if has_samples {
                             let (cr, _) =
                                 ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -321,14 +351,14 @@ pub(super) fn render_folder_plan_rows(
                             );
                         }
                         ui.add(
-                            egui::Label::new(semibold(&entry.relative_dir, 12.5, pal.ink))
+                            egui::Label::new(semibold(&entry.relative_dir, 12.5, name_col))
                                 .truncate(),
                         );
                     });
                 });
             });
 
-            if has_samples && !open_existing {
+            if has_samples && !open_existing && !checkbox_clicked && !checkbox_hovered {
                 let row_click = ui.interact(
                     header_resp.response.rect,
                     ui.id().with(("folder_row", &entry.relative_dir)),
@@ -359,30 +389,32 @@ pub(super) fn render_folder_plan_rows(
             let bar_frac = (entry.total_bytes as f32 / max_bytes as f32).clamp(0.03, 1.0);
             ui.painter().rect_filled(br, CornerRadius::same(1), pal.well);
 
-            let total_w = br.width() * bar_frac;
-            let cnt_total = (entry.photo_count
-                + entry.sidecar_count
-                + entry.video_count
-                + entry.file_count)
-                .max(1) as f32;
-            let mut sx = br.min.x;
-            for (cnt, col) in [
-                (entry.photo_count + entry.sidecar_count, pal.accent),
-                (entry.video_count, pal.caution),
-                (entry.file_count, pal.neutral_series),
-            ] {
-                if cnt == 0 {
-                    continue;
-                }
-                let sw = total_w * (cnt as f32 / cnt_total);
-                let x2 = (sx + sw).min(br.min.x + total_w);
-                if x2 > sx + 0.5 {
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(Pos2::new(sx, br.min.y), Pos2::new(x2, br.max.y)),
-                        CornerRadius::same(1),
-                        col.gamma_multiply(0.80),
-                    );
-                    sx = x2;
+            if !is_excluded {
+                let total_w = br.width() * bar_frac;
+                let cnt_total = (entry.photo_count
+                    + entry.sidecar_count
+                    + entry.video_count
+                    + entry.file_count)
+                    .max(1) as f32;
+                let mut sx = br.min.x;
+                for (cnt, col) in [
+                    (entry.photo_count + entry.sidecar_count, pal.accent),
+                    (entry.video_count, pal.caution),
+                    (entry.file_count, pal.neutral_series),
+                ] {
+                    if cnt == 0 {
+                        continue;
+                    }
+                    let sw = total_w * (cnt as f32 / cnt_total);
+                    let x2 = (sx + sw).min(br.min.x + total_w);
+                    if x2 > sx + 0.5 {
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(Pos2::new(sx, br.min.y), Pos2::new(x2, br.max.y)),
+                            CornerRadius::same(1),
+                            col.gamma_multiply(0.80),
+                        );
+                        sx = x2;
+                    }
                 }
             }
 
@@ -390,12 +422,12 @@ pub(super) fn render_folder_plan_rows(
                 ui.add_space(5.0);
                 for (fname, fsize) in &entry.sample_files {
                     ui.horizontal(|ui| {
-                        ui.add_space(18.0);
+                        ui.add_space(40.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(mono(format_bytes(*fsize), 11.0, pal.muted));
+                            ui.label(mono(format_bytes(*fsize), 11.0, meta_col));
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.add(
-                                    egui::Label::new(mono(fname, 11.0, pal.ink)).truncate(),
+                                    egui::Label::new(mono(fname, 11.0, name_col)).truncate(),
                                 );
                             });
                         });
@@ -403,7 +435,7 @@ pub(super) fn render_folder_plan_rows(
                 }
                 if entry.item_count > entry.sample_files.len() {
                     ui.horizontal(|ui| {
-                        ui.add_space(18.0);
+                        ui.add_space(40.0);
                         let rem = entry.item_count - entry.sample_files.len();
                         ui.label(
                             RichText::new(format!(
@@ -421,6 +453,13 @@ pub(super) fn render_folder_plan_rows(
         });
         let _ = row_resp.response;
 
+        if checkbox_clicked {
+            if include_checked {
+                preview.excluded_folders.remove(&entry.relative_dir);
+            } else {
+                preview.excluded_folders.insert(entry.relative_dir.clone());
+            }
+        }
         if toggle_inspect {
             if is_inspected {
                 preview.inspected.remove(&entry.relative_dir);

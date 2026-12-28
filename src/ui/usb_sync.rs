@@ -198,6 +198,8 @@ impl JustMoveItApp {
                     self.config.record_destination(folder);
                     self.archive_snap = None;
                     self.dup_result = None;
+                    self.verify_result = None;
+                    self.usb_preview.excluded_folders.clear();
                     self.save_config(ctx);
                     self.recompute_plan();
                 }
@@ -324,11 +326,13 @@ impl JustMoveItApp {
                 });
             });
 
+            let selected = self.selected_usb_stats();
+
             if dev.state == DeviceState::Ready {
                 ui.add_space(8.0);
 
-                // Summary count + media mix
-                let new_count = self.scan.new_items.len();
+                // Summary count + media mix (reflects active folder checkboxes live in 0ms)
+                let new_count = selected.count;
                 ui.horizontal(|ui| {
                     ui.label(mono(format_count(new_count), 34.0, pal.ink).strong());
                     ui.add_space(10.0);
@@ -337,7 +341,7 @@ impl JustMoveItApp {
                         if new_count > 0 {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    mono(format_bytes(self.scan.total_new_bytes), 13.5, pal.accent)
+                                    mono(format_bytes(selected.total_bytes), 13.5, pal.accent)
                                         .strong(),
                                 );
                                 ui.label(
@@ -345,37 +349,37 @@ impl JustMoveItApp {
                                 );
                             });
                             let mut parts = Vec::new();
-                            if self.scan.photo_count > 0 {
+                            if selected.photo_count > 0 {
                                 parts.push(format!(
                                     "{} {}",
-                                    format_count(self.scan.photo_count),
-                                    pluralize(self.scan.photo_count, "photo", "photos")
+                                    format_count(selected.photo_count),
+                                    pluralize(selected.photo_count, "photo", "photos")
                                 ));
                             }
-                            if self.scan.video_count > 0 {
+                            if selected.video_count > 0 {
                                 parts.push(format!(
                                     "{} {}",
-                                    format_count(self.scan.video_count),
-                                    pluralize(self.scan.video_count, "video", "videos")
+                                    format_count(selected.video_count),
+                                    pluralize(selected.video_count, "video", "videos")
                                 ));
                             }
-                            if self.scan.file_count > 0 {
+                            if selected.file_count > 0 {
                                 parts.push(format!(
                                     "{} {}",
-                                    format_count(self.scan.file_count),
-                                    pluralize(self.scan.file_count, "file", "files")
+                                    format_count(selected.file_count),
+                                    pluralize(selected.file_count, "file", "files")
                                 ));
                             }
-                            if self.scan.sidecar_count > 0 {
-                                parts.push(format!("{} edits", format_count(self.scan.sidecar_count)));
+                            if selected.sidecar_count > 0 {
+                                parts.push(format!("{} edits", format_count(selected.sidecar_count)));
                             }
-                            if self.scan.total_new_bytes >= 1024 * 1024 {
+                            if selected.total_bytes >= 1024 * 1024 {
                                 let speed_bps = self
                                     .config
                                     .last_usb_speed_bps
                                     .unwrap_or(25.0 * 1024.0 * 1024.0);
                                 let est_secs =
-                                    (self.scan.total_new_bytes as f64 / speed_bps).max(1.0);
+                                    (selected.total_bytes as f64 / speed_bps).max(1.0);
                                 parts.push(format!("~{}", format_duration(est_secs)));
                             }
                             ui.label(
@@ -386,11 +390,21 @@ impl JustMoveItApp {
                             ui.add_space(3.0);
                             paint_media_mix_bar(
                                 ui,
-                                self.scan.photo_bytes,
-                                self.scan.video_bytes,
-                                self.scan.file_bytes,
+                                selected.photo_bytes,
+                                selected.video_bytes,
+                                selected.file_bytes,
                                 210.0,
                                 pal,
+                            );
+                        } else if !self.scan.new_items.is_empty() {
+                            ui.label(semibold("All folders skipped", 13.5, pal.ink));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} folders unchecked in preview",
+                                    format_count(self.usb_preview.excluded_folders.len())
+                                ))
+                                .size(12.0)
+                                .color(pal.muted),
                             );
                         } else {
                             ui.label(semibold("Nothing new matches this filter", 13.5, pal.ink));
@@ -424,7 +438,7 @@ impl JustMoveItApp {
                 if dev.storage_total_bytes > 0 {
                     ui.add_space(8.0);
                     let reclaim_bytes = if self.config.mode == TransferMode::MoveAndFreeSpace {
-                        self.scan.total_new_bytes
+                        selected.total_bytes
                     } else {
                         0
                     };
@@ -672,6 +686,8 @@ impl JustMoveItApp {
                                     filter_changed = true;
                                 }
                             }
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Custom").size(11.5).color(pal.dim));
                             if ui
                                 .add_enabled(
                                     !self.transferring,
@@ -783,7 +799,7 @@ impl JustMoveItApp {
                 TransferMode::MoveAndFreeSpace => "Move & Sort",
                 TransferMode::BackupOnly => "Backup & Sort",
             };
-            let n = self.scan.new_items.len();
+            let n = selected.count;
             let label = if self.transferring {
                 "Transfer in progress...".into()
             } else if self.config.age_filter == AgeFilter::Custom
@@ -796,6 +812,8 @@ impl JustMoveItApp {
                 "Refresh USB to try again".into()
             } else if dev.state != DeviceState::Ready {
                 "Unlock iPhone to continue".into()
+            } else if n == 0 && !self.scan.new_items.is_empty() {
+                "All folders skipped".into()
             } else if n == 0 {
                 "No new items match this filter".into()
             } else {
@@ -803,7 +821,7 @@ impl JustMoveItApp {
                     "{verb} {} {}  ·  {}",
                     format_count(n),
                     pluralize(n, "item", "items"),
-                    format_bytes(self.scan.total_new_bytes)
+                    format_bytes(selected.total_bytes)
                 )
             };
             if primary_cta(ui, &label, pal.accent, pal.accent_ink, self.can_transfer(), pal) {
@@ -822,6 +840,8 @@ impl JustMoveItApp {
             self.config.record_destination(folder);
             self.archive_snap = None;
             self.dup_result = None;
+            self.verify_result = None;
+            self.usb_preview.excluded_folders.clear();
             self.save_config(ctx);
             self.recompute_plan();
         }
@@ -901,6 +921,7 @@ impl JustMoveItApp {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(semibold("Folder preview", 15.0, pal.ink));
                         ui.add_space(4.0);
+                        let skipped_folders = self.usb_preview.excluded_folders.len();
                         let mut meta = format!(
                             "{} {}",
                             format_count(count),
@@ -912,7 +933,15 @@ impl JustMoveItApp {
                                 format_count(self.scan.new_folders_count)
                             ));
                         }
+                        if skipped_folders > 0 {
+                            meta.push_str(&format!(" · {} skipped", format_count(skipped_folders)));
+                        }
                         ui.label(RichText::new(meta).size(12.0).color(pal.muted));
+                        if skipped_folders > 0
+                            && ghost_button(ui, "Select all", pal.accent, pal, 22.0)
+                        {
+                            self.usb_preview.excluded_folders.clear();
+                        }
                     });
                 });
             });

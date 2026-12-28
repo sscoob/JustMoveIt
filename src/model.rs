@@ -334,6 +334,8 @@ pub struct ScanResult {
     pub file_bytes: u64,
     pub total_new_bytes: u64,
     pub folder_plan: Vec<FolderPlanEntry>,
+    /// Maps `DeviceItem::object_id` -> planned `relative_dir` for instant per-folder selection filtering.
+    pub planned_folder_by_id: std::collections::HashMap<String, String>,
     pub new_folders_count: usize,
     pub dest_free_bytes: Option<u64>,
     pub inferred_start_year: i32,
